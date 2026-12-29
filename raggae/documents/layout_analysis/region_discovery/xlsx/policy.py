@@ -29,9 +29,9 @@ class XlsxLayoutPolicy(BaseModel):
     )
 
     max_cells_per_sheet: int = Field(
-        default=100000,
+        default=5_000_000,
         gt=0,
-        description="Maximum nonempty cells processed on one worksheet.",
+        description="Maximum nonempty cells processed on one worksheet; a table that goes on after them is cut there.",
     )
 
     max_regions_per_sheet: int = Field(

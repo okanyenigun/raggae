@@ -9,7 +9,7 @@ from raggae.documents.layout_analysis import (
     LayoutAnalysisResult, LayoutFinding, LayoutRegion, NativePdfLayoutAnalyzer,
     LayoutSurface, PdfPageLocation,
 )
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.layout_analysis.utils import resolve_source
 
 

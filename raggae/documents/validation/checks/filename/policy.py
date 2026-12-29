@@ -27,7 +27,7 @@ class FilenameFinding(StrEnum):
 class FilenamePolicy(BaseModel):
     """Limits and allow-lists for filename validation."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     max_submitted_chars: int = Field(
         default=1_024,

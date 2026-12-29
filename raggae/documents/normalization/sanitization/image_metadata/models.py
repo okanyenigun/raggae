@@ -26,6 +26,8 @@ class ImageMetadataIssue(BaseModel):
 
 
 class ImageMetadataReport(BaseModel):
+    """What was removed: from any page of a TIFF file, with the first page's dimensions."""
+
     model_config = ConfigDict(frozen=True)
 
     outcome: ImageMetadataOutcome

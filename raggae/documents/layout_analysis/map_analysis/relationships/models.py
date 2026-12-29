@@ -1,8 +1,20 @@
 """Evidence-labelled links between existing region IDs, not merged contents."""
 
+from dataclasses import dataclass
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typing import Literal, Self
 from ...models import LayoutFinding, LayoutOutcome
+
+
+@dataclass(frozen=True, slots=True)
+class CaptionOption:
+    """One possible caption link, weighed by the detector before it decides; not part of a result."""
+
+    caption_id: str
+    target_id: str
+    gap: float
+    priority: int
+    basis: Literal["proximity", "marked_caption", "shared_parent"]
 
 
 class RegionRelationship(BaseModel):
@@ -14,15 +26,23 @@ class RegionRelationship(BaseModel):
         "bbox_containment",
         "native_ancestry",
         "cell_range_containment",
+        "line_containment",
         "proximity",
+        "marked_caption",
         "shared_parent",
-    ]
+    ] = Field(
+        description=(
+            "What the link rests on. For a caption: shared_parent, an HTML figcaption in the "
+            "same figure; marked_caption, a region that layout calls a caption, next to its "
+            "table or picture; proximity, any short text near one, which is only a guess."
+        )
+    )
 
     @model_validator(mode="after")
     def _consistent(self) -> Self:
         if self.source_region_id == self.target_region_id:
             raise ValueError("a relationship cannot reference itself")
-        caption_basis = self.basis in ("proximity", "shared_parent")
+        caption_basis = self.basis in ("proximity", "marked_caption", "shared_parent")
         if (self.kind == "caption_candidate") != caption_basis:
             raise ValueError("relationship kind and evidence basis must agree")
         return self

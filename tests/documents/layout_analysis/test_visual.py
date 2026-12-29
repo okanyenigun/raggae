@@ -2,7 +2,7 @@
 
 from raggae.documents.layout_analysis import VisualLayoutPolicy
 
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 
 from io import BytesIO
 from types import SimpleNamespace
@@ -15,7 +15,7 @@ from pydantic import ValidationError
 
 from raggae.documents.layout_analysis import (
     DoclingLayoutService, GeometricReadingOrderResolver, ImageFrameLocation,
-    LayoutAnalysisResult, LayoutAnalyzer, LayoutDetection,
+    LayoutAnalysisResult, RegionAnalyzer, LayoutDetection,
     LayoutDetectionService, LayoutRegion, LayoutSurface, PaddleLayoutService,
     PdfPageLocation, VisualLayoutAnalyzer,
 )
@@ -26,6 +26,9 @@ class Detector:
     def __init__(self, detections=None):
         self.detections = detections
         self.calls = []
+
+    async def detect_async(self, image):
+        return self.detect(image)
 
     def detect(self, image):
         self.calls.append((image.mode, image.size, image.getpixel((0, 0))))
@@ -55,7 +58,7 @@ def test_public_protocols_and_positional_sources(tmp_path):
     detector = Detector()
     worker = VisualLayoutAnalyzer(service=detector)
     assert isinstance(detector, LayoutDetectionService)
-    assert isinstance(worker, LayoutAnalyzer)
+    assert isinstance(worker, RegionAnalyzer)
     assert worker.name == "layout_analysis_visual"
     data = raster()
     path = tmp_path / "photo.png"
@@ -150,6 +153,9 @@ def test_outside_and_empty_predictions_do_not_claim_a_blank_page():
 
 def test_service_failure_does_not_leak_diagnostics_or_keep_half_page():
     class Broken:
+        async def detect_async(self, image):
+            return self.detect(image)
+
         def detect(self, image):
             yield LayoutDetection(kind="text", bbox=(0, 0, 10, 10))
             raise RuntimeError("sensitive-file-secret")
@@ -226,6 +232,9 @@ def test_pdf_pages_password_limits_and_points(make_pdf):
 def test_actual_render_crop_rotation_origin_userunit(make_pdf, rotation, expected, unit):
     pytest.importorskip("pypdfium2")
     class RedRegion:
+        async def detect_async(self, image):
+            return self.detect(image)
+
         def detect(self, image):
             red, green, blue = image.split()
             with red, green, blue, ImageChops.subtract(red, green) as difference:

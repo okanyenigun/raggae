@@ -1,11 +1,13 @@
 """Independent normalization workers, default flows, and explicit worker chains."""
 
-from .artifacts import Artifact
 from .base import NormalizationWorker
-from .coordinator import DocumentNormalizer
+from .coordinators import DocumentNormalizer, Normalizer
 from .io import SharedInputOutputHandler
-from .models import NormalizationRequest, NormalizationResult
-from .report import DocumentNormalizationReport, NormalizationStepReport
+from .models import (
+    DocumentNormalizationReport,
+    NormalizationResult,
+    NormalizationStepReport,
+)
 from .format_conversion import (
     LibreOfficeToPdfConverter,
     OfficeToPdfFinding,
@@ -95,6 +97,7 @@ from .text_encoding import (
 
 __all__ = [
     "DocumentNormalizer",
+    "Normalizer",
     "DocumentNormalizationReport",
     "NormalizationStepReport",
     "LibreOfficeToPdfConverter",
@@ -112,7 +115,6 @@ __all__ = [
     "ImageToPdfOutcome",
     "ImageToPdfReport",
     "PillowImageToPdfConverter",
-    "Artifact",
     "SharedInputOutputHandler",
     "ImageMetadataFinding",
     "ImageMetadataIssue",
@@ -175,6 +177,5 @@ __all__ = [
     "TextEncodingOutcome",
     "TextEncodingReport",
     "NormalizationWorker",
-    "NormalizationRequest",
     "NormalizationResult",
 ]

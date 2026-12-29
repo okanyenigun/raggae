@@ -1,6 +1,7 @@
 """One structural interface, with precise reports on concrete workers."""
 
-from typing import get_args, get_origin, get_overloads, get_protocol_members, get_type_hints
+from pathlib import Path
+from typing import get_args, get_origin, get_protocol_members, get_type_hints
 
 import pytest
 
@@ -18,7 +19,6 @@ from raggae.documents.normalization import (
     ImageOrientationReport,
     ImageToPdfReport,
     LibreOfficeToPdfConverter,
-    NormalizationRequest,
     NormalizationResult,
     NormalizationWorker,
     OfficeToPdfReport,
@@ -39,6 +39,7 @@ from raggae.documents.normalization import (
     TextEncodingReport,
 )
 from raggae.documents.normalization.base import NormalizationWorker as BaseWorker
+from raggae.documents.normalization.models import NormalizationSource
 
 
 @pytest.mark.parametrize("worker_type,report_type", [
@@ -63,21 +64,21 @@ def test_every_worker_matches_shared_protocol_and_keeps_precise_report(
     worker = worker_type()
     assert isinstance(worker, NormalizationWorker)
     assert NormalizationWorker not in worker_type.__mro__
-    # Every built-in worker exposes both public call forms. The request overload
-    # still satisfies the shared protocol used by coordinators and custom workers.
-    overloads = get_overloads(worker_type.normalize)
-    assert len(overloads) == 2
-    annotations = get_type_hints(overloads[0])
-    assert annotations["request"] is NormalizationRequest
-    assert get_origin(annotations["return"]) is NormalizationResult
-    assert get_args(annotations["return"]) == (report_type,)
+    # Every built-in worker takes the document as a path or bytes, with an optional output path.
+    for method in (worker_type.normalize, worker_type.normalize_async):
+        annotations = get_type_hints(method)
+        assert annotations["source"] is NormalizationSource and NormalizationSource.__value__ == Path | str | bytes
+        assert annotations["output_path"] == Path | str | None
+        assert get_origin(annotations["return"]) is NormalizationResult
+        assert get_args(annotations["return"]) == (report_type,)
 
 
-def test_shared_protocol_only_requires_name_and_normalize():
-    assert get_protocol_members(NormalizationWorker) == {"name", "normalize"}
-    annotations = get_type_hints(NormalizationWorker.normalize)
-    assert annotations["request"] is NormalizationRequest
-    assert annotations["return"] is NormalizationResult
+def test_shared_protocol_requires_name_normalize_and_normalize_async():
+    assert get_protocol_members(NormalizationWorker) == {"name", "normalize", "normalize_async"}
+    for method in (NormalizationWorker.normalize, NormalizationWorker.normalize_async):
+        annotations = get_type_hints(method)
+        assert annotations["source"] is NormalizationSource and NormalizationSource.__value__ == Path | str | bytes
+        assert annotations["return"] is NormalizationResult
 
 
 def test_custom_worker_needs_no_inheritance_or_extra_metadata():
@@ -85,20 +86,24 @@ def test_custom_worker_needs_no_inheritance_or_extra_metadata():
         name = "custom_text_worker"
 
         def normalize(
-            self, request: NormalizationRequest
+            self, source: Path | str | bytes, *, output_path: Path | str | None = None
         ) -> NormalizationResult[TextEncodingReport]:
+            assert isinstance(source, bytes)
             return NormalizationResult(
-                artifact=request.source,
-                report=TextEncodingReport(
-                    outcome="no_change", source_encoding="utf-8"
-                ),
+                report=TextEncodingReport(outcome="no_change", source_encoding="utf-8"),
+                data=source,
             )
+
+        async def normalize_async(
+            self, source: Path | str | bytes, *, output_path: Path | str | None = None
+        ) -> NormalizationResult[TextEncodingReport]:
+            return self.normalize(source, output_path=output_path)
 
     worker: NormalizationWorker = CustomWorker()
     assert isinstance(worker, NormalizationWorker)
-    request = NormalizationRequest(source=b"Already UTF-8", output_path=None)
-    result = worker.normalize(request)
-    assert result.artifact is request.source
+    source = b"Already UTF-8"
+    result = worker.normalize(source)
+    assert result.data is source
     assert result.outcome == "no_change"
 
 
@@ -112,6 +117,11 @@ def test_objects_missing_required_members_do_not_match():
 
     assert not isinstance(NameOnly(), NormalizationWorker)
     assert not isinstance(NormalizeOnly(), NormalizationWorker)
+
+    class WithoutAsync(NormalizeOnly):
+        name = "sync only"
+
+    assert not isinstance(WithoutAsync(), NormalizationWorker)
     assert not isinstance(object(), NormalizationWorker)
 
 

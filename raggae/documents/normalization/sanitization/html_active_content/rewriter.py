@@ -3,19 +3,17 @@
 from collections import Counter
 from html import escape
 from html.parser import HTMLParser
+from typing import Any
 from .models import HtmlActiveContentCategory
+
+# Pictures stored inside the page, which load nothing and cannot hold scripts. SVG can, so it is not one.
+_EMBEDDED_IMAGES = frozenset(
+    f"image/{kind}" for kind in ("png", "jpeg", "jpg", "gif", "webp", "bmp", "tiff")
+)
 
 
 class HtmlRewriter(HTMLParser):
     """Small removal profile; deliberately not a browser-equivalent parser."""
-
-    # Newer HTMLParser versions treat iframe bodies as raw text. This profile
-    # needs their nested tags and ancestor end tags to reach our drop stack,
-    # including recovery when an outer object closes an unclosed iframe.
-    # Keep the parser's raw-text handling for scripts, styles, and other tags.
-    CDATA_CONTENT_ELEMENTS = tuple(
-        tag for tag in HTMLParser.CDATA_CONTENT_ELEMENTS if tag != "iframe"
-    )
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=False)
@@ -36,6 +34,18 @@ class HtmlRewriter(HTMLParser):
         if tag != "embed" and not self_closing:
             self._dropped.append(tag)
         return True
+
+    def set_cdata_mode(self, elem: str, **kwargs: Any) -> None:
+        """Enter raw-text mode, except for iframe.
+
+        Newer HTMLParser versions treat iframe bodies as raw text. This profile
+        needs their nested tags and ancestor end tags to reach our drop stack,
+        including recovery when an outer object closes an unclosed iframe.
+        Scripts, styles, and other tags keep the parser's raw-text handling.
+        """
+        if elem.lower() == "iframe":
+            return
+        super().set_cdata_mode(elem, **kwargs)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if self._drop_element(tag) or self._dropped:
@@ -62,6 +72,7 @@ class HtmlRewriter(HTMLParser):
                 name in {"href", "src"}
                 and value is not None
                 and self._blocked_reference(value)
+                and not (tag == "img" and name == "src" and self._embedded_image(value))
             ):
                 self.removals[HtmlActiveContentCategory.REMOTE_REFERENCE] += 1
             else:
@@ -113,6 +124,13 @@ class HtmlRewriter(HTMLParser):
     def unknown_decl(self, data: str) -> None:
         if not self._dropped:
             self.parts.append(f"<![{data}]>")
+
+    @staticmethod
+    def _embedded_image(value: str) -> bool:
+        """Whether the URL is a raster picture stored inside the page, as in ``data:image/png;base64,...``."""
+        scheme, _, rest = value.strip().partition(":")
+        media_type = rest.partition(",")[0].partition(";")[0].strip().casefold()
+        return scheme.casefold() == "data" and media_type in _EMBEDDED_IMAGES
 
     @staticmethod
     def _blocked_reference(value: str) -> bool:

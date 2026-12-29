@@ -24,6 +24,8 @@ import zipfile
 STABLE_TAG = re.compile(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", re.ASCII)
 PRIVATE_PARTS = {".git", ".venv", ".aws", ".codex", ".agents", "temp", "__pycache__"}
 TOKEN = re.compile(rb"pypi-[A-Za-z0-9_-]{20,}")
+# Internal modules built on an optional library's classes, loaded only when that library is used.
+NEEDS_EXTRA = {"raggae.documents.shared.xlsx_book": "openpyxl"}
 
 
 def git(*args: str, repository: Path) -> str:
@@ -185,13 +187,18 @@ def smoke_test(release_version: str) -> None:
     if not Path(raggae.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()):
         raise ValueError("The smoke test imported a source checkout, not an installed distribution.")
     for module in pkgutil.walk_packages(raggae.__path__, raggae.__name__ + "."):
-        importlib.import_module(module.name)
+        try:
+            importlib.import_module(module.name)
+        except ModuleNotFoundError as error:
+            library = NEEDS_EXTRA.get(module.name)
+            if library is None or (error.name or "").split(".")[0] != library:
+                raise
     normalized = StrictTextEncodingNormalizer().normalize(
         source=b"Caf\xe9", output_path=None, declared_encoding="cp1252",
     )
     if (
-        normalized.outcome != "changed" or normalized.artifact is None
-        or normalized.artifact.read_bytes() != "Café".encode("utf-8")
+        normalized.outcome != "changed"
+        or normalized.data != "Café".encode("utf-8")
     ):
         raise ValueError("The installed text normalizer did not produce UTF-8 text.")
     with TemporaryDirectory() as directory:
@@ -208,9 +215,9 @@ def smoke_test(release_version: str) -> None:
             source=csv_source, output_path=csv_destination, declared_encoding="cp1252",
         )
         if (
-            result.outcome != "changed" or result.artifact is None
-            or result.artifact.path != csv_destination
-            or result.artifact.read_bytes() != "name,note\nCafé,'=1+1\n".encode("utf-8")
+            result.outcome != "changed"
+            or result.path != csv_destination
+            or result.read_bytes() != "name,note\nCafé,'=1+1\n".encode("utf-8")
             or len(result.report.steps) != 2 or csv_source.read_bytes() != original
         ):
             raise ValueError("The installed coordinator did not normalize a CSV working copy.")

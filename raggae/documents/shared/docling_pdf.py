@@ -9,6 +9,7 @@ import warnings
 from io import BytesIO
 from pathlib import Path
 from typing import Any
+from .artifacts import password_message
 
 
 def pdf_converter(models_path: Path) -> Any:
@@ -70,6 +71,6 @@ def decrypted(data: bytes, password: str | None) -> bytes | tuple[str, str]:
                     return output.getvalue()
     except pikepdf.PasswordError:
         code = "invalid_password" if password else "password_required"
-        return code, "PDF could not be opened with the supplied password."
+        return code, password_message(password)
     except (pikepdf.PdfError, ValueError, OSError):
         return "decode_failed", "PDF could not be opened."

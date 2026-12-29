@@ -1,11 +1,12 @@
 """One declared conversion route, executed by a separately installed Pandoc."""
 
+import asyncio
 import shutil
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import BinaryIO, cast, Unpack, overload
-from .html_models import (
+from typing import BinaryIO, cast
+from .models import (
     DocumentToHtmlFinding,
     DocumentToHtmlIssue,
     DocumentToHtmlOutcome,
@@ -14,8 +15,7 @@ from .html_models import (
 )
 from ..io import SharedInputOutputHandler
 from ..utils import require_executable, require_timeout_seconds
-from ..models import NormalizationRequest, NormalizationResult
-from ..request import NormalizationArguments, resolve_request
+from ..models import NormalizationResult, NormalizationSource
 
 
 _FORMATS = frozenset({"docx", "odt", "rtf", "epub", "markdown"})
@@ -55,28 +55,27 @@ class DocumentToHtmlConverter:
     def source_format(self) -> HtmlSourceFormat:
         return self._source_format
 
-    @overload
-    def normalize(
-        self, request: NormalizationRequest
-    ) -> NormalizationResult[DocumentToHtmlReport]: ...
-
-    @overload
-    def normalize(
-        self, **kwargs: Unpack[NormalizationArguments]
-    ) -> NormalizationResult[DocumentToHtmlReport]: ...
+    async def normalize_async(
+        self,
+        source: NormalizationSource,
+        *,
+        output_path: Path | str | None = None,
+    ) -> NormalizationResult[DocumentToHtmlReport]:
+        """``normalize``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.normalize, source, output_path=output_path)
 
     def normalize(
         self,
-        request: NormalizationRequest | None = None,
-        **kwargs: object,
+        source: NormalizationSource,
+        *,
+        output_path: Path | str | None = None,
     ) -> NormalizationResult[DocumentToHtmlReport]:
-        request = resolve_request(request, kwargs)
-        report, artifact = self._io_handler.execute(
-            source=request.source,
-            output_path=request.output_path,
+        """Normalize ``source`` (a path or bytes) in memory, or into ``output_path`` when given."""
+        return self._io_handler.execute(
+            source=source,
+            output_path=output_path,
             transform=self._transform,
         )
-        return NormalizationResult(report=report, artifact=artifact)
 
     def _transform(self, source: BinaryIO, output: BinaryIO) -> DocumentToHtmlReport:
         executable = shutil.which(self._executable or "pandoc")

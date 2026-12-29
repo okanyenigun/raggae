@@ -1,8 +1,10 @@
 """Remove a documented, limited set of PDF actions and interactive content."""
 
+import asyncio
+from pathlib import Path
 import pikepdf
 from collections import Counter
-from typing import BinaryIO, Unpack, overload
+from typing import BinaryIO
 from .models import (
     PdfActiveContentCategory,
     PdfActiveContentFinding,
@@ -11,8 +13,7 @@ from .models import (
     PdfActiveContentReport,
 )
 from ...io import SharedInputOutputHandler
-from ...models import NormalizationRequest, NormalizationResult
-from ...request import NormalizationArguments, resolve_request
+from ...models import NormalizationResult, NormalizationSource
 
 
 _ACTION_CATEGORIES = {
@@ -33,29 +34,27 @@ class PdfActiveContentSanitizer:
     def name(self) -> str:
         return "normalization_pdf_active_content"
 
-    @overload
-    def normalize(
-        self, request: NormalizationRequest
-    ) -> NormalizationResult[PdfActiveContentReport]: ...
-
-    @overload
-    def normalize(
-        self, **kwargs: Unpack[NormalizationArguments]
-    ) -> NormalizationResult[PdfActiveContentReport]: ...
+    async def normalize_async(
+        self,
+        source: NormalizationSource,
+        *,
+        output_path: Path | str | None = None,
+    ) -> NormalizationResult[PdfActiveContentReport]:
+        """``normalize``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.normalize, source, output_path=output_path)
 
     def normalize(
         self,
-        request: NormalizationRequest | None = None,
-        **kwargs: object,
+        source: NormalizationSource,
+        *,
+        output_path: Path | str | None = None,
     ) -> NormalizationResult[PdfActiveContentReport]:
-        request = resolve_request(request, kwargs)
-
-        report, artifact = self._io_handler.execute(
-            source=request.source,
-            output_path=request.output_path,
+        """Normalize ``source`` (a path or bytes) in memory, or into ``output_path`` when given."""
+        return self._io_handler.execute(
+            source=source,
+            output_path=output_path,
             transform=self._transform,
         )
-        return NormalizationResult(artifact=artifact, report=report)
 
     def _transform(self, source: BinaryIO, output: BinaryIO) -> PdfActiveContentReport:
         try:

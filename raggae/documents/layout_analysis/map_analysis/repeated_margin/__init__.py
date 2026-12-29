@@ -4,4 +4,9 @@ from .base import RepeatedMarginDetector
 from .models import RepeatedMarginGroup, RepeatedMarginResult
 from .pdf import PdfRepeatedMarginDetector
 
-__all__ = ["PdfRepeatedMarginDetector", "RepeatedMarginDetector", "RepeatedMarginGroup", "RepeatedMarginResult"]
+__all__ = [
+    "PdfRepeatedMarginDetector",
+    "RepeatedMarginDetector",
+    "RepeatedMarginGroup",
+    "RepeatedMarginResult",
+]

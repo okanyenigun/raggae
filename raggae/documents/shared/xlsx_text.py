@@ -7,7 +7,7 @@ evaluated, and a formula without a saved result is ``MISSING``. Cell boxes:
 """
 
 import datetime
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Set
 from dataclasses import dataclass
 from typing import Any, Literal
 from ..layout_analysis.models import LayoutRegion
@@ -94,22 +94,6 @@ def cell_text(value: Any) -> str:
     return value_text(value).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
 
 
-def stored_value(cell: Any, cached: dict[tuple[int, int], Any] | None) -> Any:
-    """A cell's value as the readers read it.
-
-    None for an empty cell. A formula cell gives its saved result when ``cached``
-    (the saved-result workbook's cells) is given, or ``MISSING`` when there is
-    none; otherwise the stored value, formula text included.
-    """
-    if cell is None or cell.value is None:
-        return None
-    if cell.data_type == "f" and cached is not None:
-        saved = cached.get((cell.row, cell.column))
-        value = None if saved is None else saved.value
-        return MISSING if value is None else value
-    return cell.value
-
-
 # Cell boxes -------------------------------------------------------------------
 
 type Box = tuple[int, int, int, int]  # (min_col, min_row, max_col, max_row)
@@ -173,6 +157,30 @@ def contains(outer: Box, inner: Box) -> bool:
         and outer[2] >= inner[2]
         and outer[3] >= inner[3]
     )
+
+
+class MergedColumns:
+    """The columns that merged cells cover, asked for row by row from the top.
+
+    A merged cell's own first position is not covered: that is where its value is.
+    """
+
+    def __init__(self, areas: Iterable[Box]) -> None:
+        self._later = sorted(areas, key=lambda area: area[1], reverse=True)
+        self._here: list[Box] = []
+
+    def covered(self, row: int) -> Set[int]:
+        while self._later and self._later[-1][1] <= row:
+            self._here.append(self._later.pop())
+        if not self._here:
+            return frozenset()
+        self._here = [area for area in self._here if area[3] >= row]
+        return {
+            column
+            for left, top, right, _ in self._here
+            for column in range(left, right + 1)
+            if (row, column) != (top, left)
+        }
 
 
 def _intersects(first: Box, second: Box) -> bool:

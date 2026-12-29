@@ -24,7 +24,7 @@ from raggae.documents.layout_analysis import (
     PptxShapeLocation,
 )
 from raggae.documents.layout_analysis.region_discovery.pptx import PptxLayoutAnalyzer
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from tests.documents.image_extractor.conftest import make_layout, picture_file, rezip
 
 BLANK = 6
@@ -273,7 +273,7 @@ def test_chart_regions_hidden_slides_and_unresolved_shapes(deck):
     changed = save(presentation)
     layout = PptxLayoutAnalyzer().analyze(changed)
     chart = next(
-        r.id for r in layout.regions if r.kind == "unknown" and r.surface_id == "slide-2"
+        r.id for r in layout.regions if r.kind == "table" and r.surface_id == "slide-2"
     )
     picture = ids(layout, "image")[2]
     surface = next(s for s in layout.surfaces if s.id_ == "slide-2")

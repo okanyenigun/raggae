@@ -42,6 +42,8 @@ class FindingCode(StrEnum):
     SELECTION_OVERLAP = (
         "selection_overlap"  # Selected regions share content; neither read.
     )
+    LAYOUT_NOT_USED = "layout_not_used"  # Reader reads whole documents only, and did.
+    SKIPPED = "skipped"  # The caller turned text reading off.
     REGION_UNRESOLVED = (
         "region_unresolved"  # Region's location not found in the source.
     )
@@ -120,6 +122,11 @@ class TextBlock(BaseModel):
         description="Zero-based source page index. The first PDF page is 0; non-paginated documents use 0 for every block. Geometry belongs to layout analysis.",
         examples=[0, 1],
     )
+    sheet_name: Annotated[str, Field(min_length=1)] | None = Field(
+        default=None,
+        description="Name of the worksheet the text is on; None for a document that is not a workbook.",
+        examples=["Sales 2026", None],
+    )
     content_format: TextContentFormat = Field(
         default=TextContentFormat.PLAIN_TEXT,
         description="Representation of text: plain text, Markdown, or serialized JSON content.",
@@ -176,7 +183,7 @@ class TextReadResult(BaseModel):
         examples=["text_reader_plain"],
     )
     outcome: TextReadOutcome = Field(
-        description="Success means the requested scope completed; partial means some work is missing; failed means none completed; not_applicable means an unsupported format.",
+        description="Success means the requested scope completed; partial means some work is missing; failed means none completed; not_applicable means an unsupported format, or that reading was skipped.",
         examples=["success", "partial", "failed", "not_applicable"],
     )
     blocks: tuple[TextBlock, ...] = Field(

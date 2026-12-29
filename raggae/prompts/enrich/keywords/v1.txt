@@ -1,0 +1,1 @@
+The chunk's key phrases, as a person searching for it would type them: up to 10 short words or phrases from the chunk, most important first, in the chunk's language.

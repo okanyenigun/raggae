@@ -16,7 +16,7 @@ from raggae.documents.layout_analysis import (
     NativePdfLayoutAnalyzer,
     PdfPageLocation,
 )
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.text_reader import (
     PdfplumberTextReader,
     TextReader,
@@ -238,7 +238,7 @@ def test_image_region_is_unsupported_while_text_region_succeeds(
         surfaces=column_layout.surfaces,
         regions=(column_layout.regions[0], image),
     )
-    result = PdfplumberTextReader().read(columns_pdf, layout=layout)
+    result = PdfplumberTextReader().read(columns_pdf, layout=layout, region_ids=["left", "image"])
     assert result.outcome == "partial" and result.blocks[0].region_id == "left"
     assert result.findings[0].region_id == "image"
     assert result.findings[0].code == "selection_unsupported"

@@ -56,21 +56,22 @@ class DocxBodyLocation(BaseModel):
 
 
 class DocxElementLocation(BaseModel):
-    """Zero-based element-child indexes, starting at the document body.
+    """Zero-based element-child indexes, starting at the document body, or at a notes part's root.
 
-    Resolve the package part, find its w:body, then follow child_indexes using
-    list(element)[index]. The locator identifies structure without copying text.
+    Resolve the package part, find its w:body, or take the root of a part with
+    footnotes or endnotes, then follow child_indexes using list(element)[index].
+    The locator identifies structure without copying text.
     """
 
     model_config = ConfigDict(frozen=True)
     part: str = Field(
         min_length=1,
         description="Word ZIP entry containing this element, without a leading slash.",
-        examples=["word/document.xml"],
+        examples=["word/document.xml", "word/footnotes.xml"],
     )
     child_indexes: tuple[Annotated[int, Field(ge=0, strict=True)], ...] = Field(
         min_length=1,
-        description="Zero-based XML element-child indexes starting at w:body. For [2, 0], select the third body child, then its first child.",
+        description="Zero-based XML element-child indexes starting at w:body, or at the root of a notes part. For [2, 0], select the third body child, then its first child.",
         examples=[[2], [2, 0]],
     )
 
@@ -99,6 +100,52 @@ class HtmlElementLocation(BaseModel):
         description="HTML tag name at this source location. It describes markup, not a browser-rendered rectangle.",
         examples=["p", "table", "img"],
     )
+
+
+class MarkdownDocumentLocation(BaseModel):
+    """The whole Markdown source, which has no pages."""
+
+    model_config = ConfigDict(frozen=True)
+    element: Literal["markdown"] = Field(
+        default="markdown",
+        description="Identifies the whole Markdown source, which has no page boundaries. Differs from an HTML document's, so a saved layout loads back as Markdown.",
+        examples=["markdown"],
+    )
+
+
+class MarkdownLinesLocation(BaseModel):
+    """Lines of the Markdown source, or one picture written inside them.
+
+    Lines end at a line feed, a carriage return, or both together, as in
+    CommonMark and in text editors.
+    """
+
+    model_config = ConfigDict(frozen=True)
+    first_line: int = Field(
+        ge=1,
+        strict=True,
+        description="One-based number of the first source line, as a text editor shows it.",
+        examples=[155],
+    )
+    last_line: int = Field(
+        ge=1,
+        strict=True,
+        description="One-based number of the last source line, itself included. Equal to first_line for a single line.",
+        examples=[159],
+    )
+    image_index: int | None = Field(
+        default=None,
+        ge=0,
+        strict=True,
+        description="Zero-based position of one picture among the pictures written in these lines. None when the location is the lines themselves.",
+        examples=[None, 0],
+    )
+
+    @model_validator(mode="after")
+    def _ordered_lines(self) -> Self:
+        if self.last_line < self.first_line:
+            raise ValueError("last_line must not come before first_line")
+        return self
 
 
 class PptxSlideLocation(BaseModel):
@@ -232,11 +279,12 @@ class LayoutSurface(BaseModel):
         PdfPageLocation
         | DocxBodyLocation
         | HtmlDocumentLocation
+        | MarkdownDocumentLocation
         | PptxSlideLocation
         | XlsxSheetLocation
         | ImageFrameLocation
     ) = Field(
-        description="Source locator for this surface: PDF page, image frame, Word body, HTML document, slide, or worksheet. Must match kind.",
+        description="Source locator for this surface: PDF page, image frame, Word body, HTML or Markdown document, slide, or worksheet. Must match kind.",
         examples=[{"page_number": 1}, {"sheet_number": 2, "sheet_name": "Sales 2026"}],
     )
     width: float | None = Field(
@@ -248,7 +296,7 @@ class LayoutSurface(BaseModel):
     height: float | None = Field(
         default=None,
         gt=0,
-        description="Positive surface height in unit. None for unrendered Word/HTML flows and worksheet surfaces.",
+        description="Positive surface height in unit. None for unrendered Word/HTML/Markdown flows and worksheet surfaces.",
         examples=[792.0, 720.0, None],
     )
     unit: Literal["pt", "px"] | None = Field(
@@ -298,7 +346,8 @@ class LayoutSurface(BaseModel):
                     "a sheet requires a sheet locator and has no page geometry"
                 )
         elif not isinstance(
-            self.location, (DocxBodyLocation, HtmlDocumentLocation)
+            self.location,
+            (DocxBodyLocation, HtmlDocumentLocation, MarkdownDocumentLocation),
         ) or any(value is not None for value in (self.width, self.height, self.unit)):
             raise ValueError("a flow requires a body locator and has no page geometry")
         return self
@@ -346,13 +395,14 @@ class LayoutRegion(BaseModel):
     location: (
         DocxElementLocation
         | HtmlElementLocation
+        | MarkdownLinesLocation
         | PptxShapeLocation
         | XlsxRangeLocation
         | XlsxDrawingLocation
         | None
     ) = Field(
         default=None,
-        description="Native source location for reopening a Word/HTML element, slide shape, worksheet range, or worksheet drawing. Required when bbox is unavailable; PDF/image regions use their surface locator and bbox.",
+        description="Native source location for reopening a Word/HTML element, Markdown lines, slide shape, worksheet range, or worksheet drawing. Required when bbox is unavailable; PDF/image regions use their surface locator and bbox.",
         examples=[
             {"part": "word/document.xml", "child_indexes": [2]},
             {"sheet_name": "Sales 2026", "cell_range": "A1:D8"},
@@ -516,14 +566,20 @@ class LayoutAnalysisResult(BaseModel):
                     raise ValueError(
                         "HTML flow regions require an element locator and no bbox"
                     )
+            elif isinstance(surface.location, MarkdownDocumentLocation):
+                if region.bbox is not None or not isinstance(
+                    region.location, MarkdownLinesLocation
+                ):
+                    raise ValueError(
+                        "Markdown flow regions require a lines locator and no bbox"
+                    )
             elif (
                 region.bbox is not None
                 or not isinstance(region.location, DocxElementLocation)
                 or not isinstance(surface.location, DocxBodyLocation)
-                or region.location.part != surface.location.part
             ):
                 raise ValueError(
-                    "flow regions require a locator in the same part and no bbox"
+                    "Word flow regions require an element locator and no bbox"
                 )
         if self.outcome in ("failed", "not_applicable") and (
             self.surfaces or self.regions

@@ -1,6 +1,6 @@
 [project]
 name = "raggae"
-version = "0.6.0"
+version = "0.7.0"
 description = "A modular Python SDK for building retrieval-augmented generation pipelines"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -22,9 +22,12 @@ layout-docx = ["python-docx==1.2.0"]
 layout-pptx = ["python-pptx==1.0.2"]
 layout-xlsx = ["openpyxl==3.1.5"]
 layout-html = ["beautifulsoup4==4.15.0"]
+layout-markdown = ["markdown-it-py==4.2.0"]
 layout-visual = ["pypdfium2==5.13.0"]
 layout-paddle = ["paddleocr==3.7.0", "paddlepaddle==3.3.1", "numpy==2.3.5"]
 layout-docling = ["transformers==4.57.1", "torch==2.9.0", "torchvision==0.24.0"]
+# LayoutReader wrapper only: raggae ships no weights; users install a checkpoint themselves.
+layout-layoutreader = ["transformers==4.57.1", "torch==2.9.0"]
 image-pdf = ["pypdfium2==5.13.0"]
 table-ocr = ["img2table==1.4.0"]
 text-markdown = ["markdown-it-py==4.2.0"]
@@ -43,6 +46,12 @@ text-docling = ["docling-slim[convert-core,format-pdf,models-local]==2.150.1"]
 text-tesseract = ["pytesseract==0.3.13"]
 text-paddle = ["paddleocr==3.7.0", "paddlepaddle==3.3.1", "numpy==2.3.5"]
 text-unstructured = ["unstructured[docx,pptx,xlsx,md]==0.27.8"]
+# LLM captions of images and tables through hiyal (MIT); it installs the OpenAI, Anthropic, Google and Ollama SDKs.
+llm-hiyal = ["hiyal==0.0.5"]
+chunk-tiktoken = ["tiktoken==0.14.0"]
+chunk-huggingface = ["tokenizers==0.22.2"]
+embed-openai = ["openai==3.58.0"]
+embed-sentence-transformers = ["sentence-transformers==5.7.0", "torch==2.9.0"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["raggae"]
@@ -59,6 +68,8 @@ filterwarnings = [
     "ignore:`force_full_page_ocr` is deprecated:DeprecationWarning",
     "ignore:This field is deprecated. Use `generate_page_images=True`:DeprecationWarning",
     "ignore:No ccache found:UserWarning",
+    # PyMuPDF's compiled types, on import; its newest release (2.3) still has them.
+    "ignore:builtin type [Ss]wig\\w+ has no __module__ attribute:DeprecationWarning",
 ]
 
 [tool.pyright]

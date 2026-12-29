@@ -4,11 +4,11 @@ from io import BytesIO
 
 import pikepdf
 import pytest
+
+from tests.documents.normalization.helpers import source_bytes
 from pydantic import ValidationError
 
 from raggae.documents.normalization import (
-    Artifact,
-    NormalizationRequest,
     NormalizationResult,
     PdfMetadataFinding,
     PdfMetadataIssue,
@@ -52,7 +52,7 @@ def encoded_pdf(*, info=True, xmp=True, pages=2, user=None, extras=False):
 
 
 @pytest.mark.parametrize("info,xmp", [(True, False), (False, True), (True, True)])
-@pytest.mark.parametrize("source_kind", ["bytes", "path", "artifact"])
+@pytest.mark.parametrize("source_kind", ["bytes", "path"])
 @pytest.mark.parametrize("disk", [False, True])
 def test_metadata_removed_and_page_content_retained(info, xmp, source_kind, disk, tmp_path):
     original = encoded_pdf(info=info, xmp=xmp)
@@ -61,20 +61,18 @@ def test_metadata_removed_and_page_content_retained(info, xmp, source_kind, disk
         path = tmp_path / "input.bin"
         path.write_bytes(original)
         source = str(path)
-    elif source_kind == "artifact":
-        source = Artifact(data=original)
     destination = tmp_path / "clean.pdf" if disk else None
-    request = NormalizationRequest(source=source, output_path=destination)
-    result = PdfMetadataSanitizer().normalize(request)
+    request = dict(source=source, output_path=destination)
+    result = PdfMetadataSanitizer().normalize(**request)
     assert type(result) is NormalizationResult
     assert result.outcome == "changed"
     assert result.report.document_info_removed is info
     assert result.report.xmp_removed is xmp
     assert result.report.page_count == 2
     assert result.report.issues == ()
-    assert request.source.read_bytes() == original
-    assert result.artifact.path == destination
-    with pikepdf.Pdf.open(BytesIO(result.artifact.read_bytes()), attempt_recovery=False) as actual:
+    assert source_bytes(request["source"]) == original
+    assert result.path == destination
+    with pikepdf.Pdf.open(BytesIO(result.read_bytes()), attempt_recovery=False) as actual:
         assert "/Info" not in actual.trailer
         assert "/Metadata" not in actual.Root
         assert not actual.is_encrypted
@@ -89,12 +87,10 @@ def test_metadata_removed_and_page_content_retained(info, xmp, source_kind, disk
 
 @pytest.mark.parametrize("disk", [False, True])
 def test_no_metadata_returns_exact_original_without_creating_info(disk, tmp_path):
-    original = Artifact(data=encoded_pdf(info=False, xmp=False))
-    result = PdfMetadataSanitizer().normalize(NormalizationRequest(
-        source=original, output_path=tmp_path / "unused.pdf" if disk else None,
-    ))
+    original = encoded_pdf(info=False, xmp=False)
+    result = PdfMetadataSanitizer().normalize(source=original, output_path=tmp_path / "unused.pdf" if disk else None)
     assert result.outcome == "no_change"
-    assert result.artifact is original
+    assert result.data is original
     assert not result.report.document_info_removed
     assert not result.report.xmp_removed
     assert not list(tmp_path.iterdir())
@@ -102,19 +98,17 @@ def test_no_metadata_returns_exact_original_without_creating_info(disk, tmp_path
 
 def test_idempotent_and_shared_settings_ignored():
     worker = PdfMetadataSanitizer()
-    first = worker.normalize(NormalizationRequest(
-        source=Artifact(data=encoded_pdf(), password="unused-secret"), output_path=None, declared_encoding="ascii",
-    ))
-    second = worker.normalize(NormalizationRequest(source=first.artifact, output_path=None))
+    first = worker.normalize(source=encoded_pdf(), output_path=None)
+    second = worker.normalize(source=first.data, output_path=None)
     assert second.outcome == "no_change"
-    assert second.artifact is first.artifact
+    assert second.data is first.data
     assert "unused-secret" not in repr(first)
 
 
 def test_active_content_page_metadata_and_signature_fields_outside_scope():
-    result = PdfMetadataSanitizer().normalize(NormalizationRequest(source=encoded_pdf(extras=True), output_path=None))
+    result = PdfMetadataSanitizer().normalize(source=encoded_pdf(extras=True), output_path=None)
     assert result.outcome == "changed"
-    with pikepdf.Pdf.open(BytesIO(result.artifact.read_bytes())) as actual:
+    with pikepdf.Pdf.open(BytesIO(result.read_bytes())) as actual:
         assert str(actual.Root.OpenAction.S) == "/JavaScript"
         assert str(actual.Root.AcroForm.Fields[0].FT) == "/Sig"
         assert actual.pages[0].obj.Metadata.read_bytes() == b"Keep page-level metadata"
@@ -124,9 +118,9 @@ def test_active_content_page_metadata_and_signature_fields_outside_scope():
 
 @pytest.mark.parametrize("data", [b"", b"not a PDF", b"%PDF-1.7\ninvalid"])
 def test_malformed_input_returns_no_artifact(data, tmp_path):
-    result = PdfMetadataSanitizer().normalize(NormalizationRequest(source=data, output_path=tmp_path / "output.pdf"))
+    result = PdfMetadataSanitizer().normalize(source=data, output_path=tmp_path / "output.pdf")
     assert result.outcome == "failed"
-    assert result.artifact is None
+    assert result.data is result.path is None
     assert result.report.issues[0].code == PdfMetadataFinding.DECODE_FAILED
     assert not list(tmp_path.iterdir())
 
@@ -134,33 +128,27 @@ def test_malformed_input_returns_no_artifact(data, tmp_path):
 def test_strict_open_does_not_repair_cross_reference():
     data = encoded_pdf()
     prefix, _ = data.rsplit(b"startxref\n", 1)
-    result = PdfMetadataSanitizer().normalize(NormalizationRequest(
-        source=prefix + b"startxref\n0\n%%EOF\n", output_path=None,
-    ))
+    result = PdfMetadataSanitizer().normalize(source=prefix + b"startxref\n0\n%%EOF\n", output_path=None)
     assert result.report.issues[0].code == PdfMetadataFinding.DECODE_FAILED
-    assert result.artifact is None
+    assert result.data is result.path is None
 
 
 def test_password_required_pdf_must_use_access_worker_first(tmp_path):
     data = encoded_pdf(user="open-me")
-    result = PdfMetadataSanitizer().normalize(NormalizationRequest(
-        source=Artifact(data=data, password="open-me"), output_path=tmp_path / "output.pdf",   # ggignore: synthetic PDF fixture password.
-    ))
-    assert result.artifact is None
+    result = PdfMetadataSanitizer().normalize(source=data, output_path=tmp_path / "output.pdf")
+    assert result.data is result.path is None
     assert result.report.issues[0].code == PdfMetadataFinding.PASSWORD_REQUIRED
     assert "open-me" not in result.report.model_dump_json()
     assert not list(tmp_path.iterdir())
-    accessible = PdfDecryptionNormalizer().normalize(NormalizationRequest(
-        source=Artifact(data=data, password="open-me"), output_path=None,   # ggignore: synthetic PDF fixture password.
-    ))
-    sanitized = PdfMetadataSanitizer().normalize(NormalizationRequest(source=accessible.artifact, output_path=None))
+    accessible = PdfDecryptionNormalizer().normalize(source=data, password="open-me", output_path=None)   # ggignore: synthetic PDF fixture password.
+    sanitized = PdfMetadataSanitizer().normalize(source=accessible.data, output_path=None)
     assert sanitized.outcome == "changed"
 
 
 def test_empty_password_encrypted_pdf_can_be_read():
-    result = PdfMetadataSanitizer().normalize(NormalizationRequest(source=encoded_pdf(user=""), output_path=None))
+    result = PdfMetadataSanitizer().normalize(source=encoded_pdf(user=""), output_path=None)
     assert result.outcome == "changed"
-    with pikepdf.Pdf.open(BytesIO(result.artifact.read_bytes())) as actual:
+    with pikepdf.Pdf.open(BytesIO(result.read_bytes())) as actual:
         assert not actual.is_encrypted
         assert "/Info" not in actual.trailer
         assert "/Metadata" not in actual.Root
@@ -177,14 +165,14 @@ def test_save_failure_cleanup(error, monkeypatch, tmp_path):
         raise error
 
     monkeypatch.setattr(pikepdf.Pdf, "save", broken_save)
-    request = NormalizationRequest(source=data, output_path=tmp_path / "output.pdf")
+    request = dict(source=data, output_path=tmp_path / "output.pdf")
     if isinstance(error, OSError):
         with pytest.raises(OSError) as caught:
-            PdfMetadataSanitizer().normalize(request)
+            PdfMetadataSanitizer().normalize(**request)
         assert caught.value is error
     else:
-        result = PdfMetadataSanitizer().normalize(request)
-        assert result.artifact is None
+        result = PdfMetadataSanitizer().normalize(**request)
+        assert result.data is result.path is None
         assert result.report.issues[0].code == PdfMetadataFinding.ENCODE_FAILED
         assert not result.report.document_info_removed
         assert not result.report.xmp_removed
@@ -205,8 +193,8 @@ def test_removal_error_returns_safe_failure(monkeypatch, tmp_path):
             raise pikepdf.PdfError("private metadata diagnostics")
 
     monkeypatch.setattr(pikepdf.Pdf, "open", lambda *args, **kwargs: BrokenDocument())
-    result = PdfMetadataSanitizer().normalize(NormalizationRequest(source=b"test fixture", output_path=tmp_path / "output.pdf"))
-    assert result.artifact is None
+    result = PdfMetadataSanitizer().normalize(source=b"test fixture", output_path=tmp_path / "output.pdf")
+    assert result.data is result.path is None
     assert result.report.issues[0].code == PdfMetadataFinding.SANITIZATION_FAILED
     assert "private" not in result.report.model_dump_json()
     assert not list(tmp_path.iterdir())
@@ -217,7 +205,7 @@ def test_existing_destination_never_overwritten(tmp_path):
     data = encoded_pdf()
     path.write_bytes(data)
     with pytest.raises(FileExistsError):
-        PdfMetadataSanitizer().normalize(NormalizationRequest(source=path, output_path=path))
+        PdfMetadataSanitizer().normalize(source=path, output_path=path)
     assert path.read_bytes() == data
 
 
@@ -227,7 +215,7 @@ def test_worker_contract():
     assert worker.name == "normalization_pdf_metadata"
     assert not hasattr(worker, "implementation")
     assert not hasattr(worker, "version")
-    with pytest.raises(TypeError, match="NormalizationRequest"):
+    with pytest.raises(TypeError, match="source must be a path"):
         worker.normalize({})
 
 

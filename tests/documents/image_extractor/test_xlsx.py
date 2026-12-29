@@ -23,7 +23,7 @@ from raggae.documents.layout_analysis import (
     XlsxSheetLocation,
 )
 from raggae.documents.layout_analysis.region_discovery.xlsx import XlsxLayoutAnalyzer
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from tests.documents.image_extractor.conftest import WMF, make_layout, picture_file, rezip
 
 
@@ -118,6 +118,12 @@ def test_page_index_counts_chart_sheets_and_charts_are_reported(book):
         ("unsupported_content", 1, None),
         ("unsupported_content", 2, None),
     ]
+
+
+@pytest.mark.parametrize("with_layout", [True, False])
+def test_each_picture_names_its_sheet(book, with_layout):
+    layout = XlsxLayoutAnalyzer().analyze(book) if with_layout else None
+    assert [picture.sheet_name for picture in extract(book, layout=layout).images] == ["Products", "Products", "Notes"]
 
 
 def test_alt_text_is_the_stored_description(book):

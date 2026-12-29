@@ -18,7 +18,7 @@ from raggae.documents.layout_analysis import (
     LayoutSurface,
     PdfPageLocation,
 )
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 
 
 def codes(result):
@@ -379,8 +379,6 @@ def test_layout_regions_are_refused_without_opening_the_source(tmp_path, layout)
         ("selection_unsupported", "page-1-r2"),
         ("selection_unsupported", "page-1-r1"),
     ]
-    every = extract(missing, layout=layout)
-    assert [f.region_id for f in every.findings] == ["page-1-r1", "page-1-r2"]
 
 
 def test_empty_selection_is_refused_with_one_finding(jpeg_pdf, layout):

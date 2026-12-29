@@ -1,5 +1,6 @@
 """Pictures from a PDF with PDFium: as they appear on the page, or as stored files."""
 
+import asyncio
 from collections.abc import Sequence
 from contextlib import closing
 from io import BytesIO
@@ -32,7 +33,8 @@ from ..utils import (
     too_many_pixels,
 )
 from ...layout_analysis.models import LayoutAnalysisResult, LayoutRegion, LayoutSurface
-from ...normalization.artifacts import Artifact
+from ...shared.pdfium import PDFIUM
+from ...shared.artifacts import Artifact
 from ...shared.pages import PdfPages
 from ...shared.pdf_geometry import displayed_box, inside, pdf_box
 from ...shared.sources import as_artifact
@@ -95,6 +97,18 @@ class PdfiumImageExtractor:
     def name(self) -> str:
         return "image_extractor_pdfium"
 
+    async def extract_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> ImageExtractResult:
+        """``extract``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.extract, source, layout=layout, region_ids=region_ids
+        )
+
     def extract(
         self,
         source: Path | str | bytes | Artifact,
@@ -131,10 +145,10 @@ class PdfiumImageExtractor:
         findings: list[ImageExtractFinding] = []
         if selected is None:
             plan: dict[int, list[LayoutRegion] | None] = dict.fromkeys(
-                range(len(document))
+                range(pages.count)
             )
         else:
-            pending, findings = place_regions(selected, surfaces, len(document))
+            pending, findings = place_regions(selected, surfaces, pages.count)
             plan = dict(sorted(pending.items()))
 
         images: list[ExtractedImage] = []
@@ -206,7 +220,7 @@ class PdfiumImageExtractor:
         """
         findings: list[ImageExtractFinding] = []
         boxes: list[tuple[str | None, DisplayedBox]] = []
-        with closing(document[index]) as page:
+        with PDFIUM, closing(document[index]) as page:
             crop, rotation, size = page_geometry(page, unit)
             if regions is None:
                 for _, bounds in drawn_pictures(page):
@@ -290,7 +304,7 @@ class PdfiumImageExtractor:
         findings: list[ImageExtractFinding] = []
         owned: list[tuple[str | None, Any]] = []
         completed = 0
-        with closing(document[index]) as page:
+        with PDFIUM, closing(document[index]) as page:
             crop, rotation, size = page_geometry(page, unit)
             pictures = [
                 (picture, bounds)

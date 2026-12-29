@@ -17,17 +17,19 @@ run without the spaCy model, so a read never contacts the network or modifies
 the environment.
 """
 
+import asyncio
 import importlib.util
 import os
 from collections.abc import Sequence
 from pathlib import Path
 from stat import S_ISREG
 from typing import Any
+from .utils.sources import reads_whole_documents
 from .models import FindingCode, TextBlock, TextReadFinding, TextReadResult
 from .utils.sources import failure, prepare_source, read_source_text, require_encoding
 from .utils.unstructured_text import element_text
 from ..layout_analysis.models import LayoutAnalysisResult
-from ..normalization.artifacts import Artifact
+from ..shared.artifacts import Artifact
 from ..normalization.models import TextEncoding
 
 
@@ -50,6 +52,19 @@ class UnstructuredReader:
     def _partition(self, source: str | bytes) -> list[Any]:
         raise NotImplementedError
 
+    async def read_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TextReadResult:
+        """``read``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.read, source, layout=layout, region_ids=region_ids
+        )
+
+    @reads_whole_documents
     def read(
         self,
         source: Path | str | bytes | Artifact,
@@ -98,7 +113,12 @@ class UnstructuredReader:
                 FindingCode.PARSE_FAILED, "Unstructured could not partition the source."
             )
         blocks = [
-            TextBlock(text=text, page_index=UnstructuredReader._page_index(element))
+            TextBlock(
+                text=text,
+                page_index=UnstructuredReader._page_index(element),
+                # Unstructured's name for a worksheet's name; other formats have none.
+                sheet_name=getattr(element.metadata, "page_name", None),
+            )
             for element in elements
             if (text := element_text(element))
         ]

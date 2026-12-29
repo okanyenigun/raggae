@@ -14,7 +14,7 @@ class CapabilityFinding(StrEnum):
 class CapabilityPolicy(BaseModel):
     """How hard to look before answering whether a document holds text."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     sampled_pages: int = Field(
         default=3,

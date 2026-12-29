@@ -1,5 +1,6 @@
 """Extract only a saved page's main article, as Markdown, with trafilatura."""
 
+import asyncio
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
@@ -10,9 +11,15 @@ from ..models import (
     TextReadFinding,
     TextReadResult,
 )
-from ..utils.sources import failure, prepare_source, read_source_text, require_encoding
+from ..utils.sources import (
+    reads_whole_documents,
+    failure,
+    prepare_source,
+    read_source_text,
+    require_encoding,
+)
 from ...layout_analysis.models import LayoutAnalysisResult
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact
 from ...normalization.models import TextEncoding
 
 
@@ -44,6 +51,19 @@ class ArticleHtmlTextReader:
     def name(self) -> str:
         return "text_reader_article_html"
 
+    async def read_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TextReadResult:
+        """``read``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.read, source, layout=layout, region_ids=region_ids
+        )
+
+    @reads_whole_documents
     def read(
         self,
         source: Path | str | bytes | Artifact,

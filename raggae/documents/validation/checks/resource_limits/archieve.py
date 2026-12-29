@@ -1,5 +1,7 @@
+import asyncio
 import zipfile
 from pathlib import Path
+from typing import Any
 from .policy import ArchiveLimits, ResourceFinding
 from ..utils import require_path, applicability, unreadable, make_finding
 from ...schemas.result import CheckOutcome, FactValue, Finding
@@ -13,10 +15,24 @@ class ArchiveResourceProbe:
     The sizes are what the archive claims about itself. A lying archive is still
     caught, because extraction is bounded downstream — but the cheap refusal
     happens here, on the claim.
+
+    Configure it with an ``ArchiveLimits``, or with the policy's fields as keywords
+    (``ArchiveResourceProbe(max_entries=500)``), not both.
     """
 
-    def __init__(self, policy: ArchiveLimits | None = None) -> None:
-        self._policy = policy or ArchiveLimits()
+    def __init__(self, policy: ArchiveLimits | None = None, **settings: Any) -> None:
+        if policy is not None and settings:
+            raise TypeError("pass an ArchiveLimits or its fields as keywords, not both")
+        self._policy = policy if policy is not None else ArchiveLimits(**settings)
+
+    async def check_async(
+        self,
+        path: Path,
+        detected_format: str | None = None,
+        password: str | None = None,
+    ) -> CheckOutcome:
+        """``check``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.check, path, detected_format, password)
 
     def check(
         self,
@@ -47,7 +63,9 @@ class ArchiveResourceProbe:
                     unreadable(
                         ResourceFinding.UNREADABLE,
                         target,
-                        ValueError("Archive declares expanded bytes without compressed bytes"),
+                        ValueError(
+                            "Archive declares expanded bytes without compressed bytes"
+                        ),
                     ),
                 )
             )

@@ -15,7 +15,7 @@ from raggae.documents.layout_analysis import (
     NativePdfLayoutAnalyzer,
 )
 from raggae.documents.layout_analysis.models import DocxBodyLocation, PdfPageLocation
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.text_reader import (
     PdfminerTextReader,
     PdfplumberTextReader,
@@ -297,7 +297,7 @@ def test_image_regions_non_pdf_surfaces_missing_pages_and_mismatched_sizes(
             ),
         ),
     )
-    result = PdfminerTextReader().read(data, layout=layout)
+    result = PdfminerTextReader().read(data, layout=layout, region_ids=[r.id for r in layout.regions])
     assert result.outcome == "partial"
     assert [(b.region_id, b.text) for b in result.blocks] == [
         ("text", "Shipping labels\nCost: 90 USD")

@@ -1,6 +1,8 @@
+import asyncio
 import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from typing import Any
 from .base import reference_finding
 from .policy import ActiveContentPolicy, ActiveContentFinding
 from ..utils import require_path, applicability, unreadable, make_finding
@@ -19,10 +21,28 @@ class OoxmlActiveContentProbe:
 
     Only the relationship XML is decompressed — a few hundred bytes naming what
     the document points at. The document body is left alone.
+
+    Configure it with an ``ActiveContentPolicy``, or with the policy's fields as keywords
+    (``OoxmlActiveContentProbe(allowed_reference_hosts={"example.com"})``), not both.
     """
 
-    def __init__(self, policy: ActiveContentPolicy | None = None) -> None:
-        self._policy = policy or ActiveContentPolicy()
+    def __init__(
+        self, policy: ActiveContentPolicy | None = None, **settings: Any
+    ) -> None:
+        if policy is not None and settings:
+            raise TypeError(
+                "pass an ActiveContentPolicy or its fields as keywords, not both"
+            )
+        self._policy = policy if policy is not None else ActiveContentPolicy(**settings)
+
+    async def check_async(
+        self,
+        path: Path,
+        detected_format: str | None = None,
+        password: str | None = None,
+    ) -> CheckOutcome:
+        """``check``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.check, path, detected_format, password)
 
     def check(
         self,

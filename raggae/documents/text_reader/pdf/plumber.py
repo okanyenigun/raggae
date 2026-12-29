@@ -1,5 +1,6 @@
 """Read stored PDF characters without OCR, normalization, or hidden routing."""
 
+import asyncio
 from collections.abc import Sequence
 from io import BytesIO
 from math import isclose
@@ -7,19 +8,15 @@ from pathlib import Path
 from stat import S_ISREG
 from typing import TYPE_CHECKING, Any
 from ..models import FindingCode, TextBlock, TextReadFinding, TextReadResult
-from ..utils.sources import nothing_selected
+from ..utils.sources import nothing_selected, select_text_regions
 from ...layout_analysis.models import (
     LayoutAnalysisResult,
     LayoutRegion,
     LayoutSurface,
     PdfPageLocation,
 )
-from ...layout_analysis.region_discovery.pdf.geometry import (
-    contains_center,
-    displayed_crop,
-)
-from ...normalization.artifacts import Artifact
-from ...shared.pdf_geometry import unrotated_characters
+from ...shared.artifacts import Artifact, password_message
+from ...shared.pdf_geometry import assembled_text, contains_center, displayed_crop
 
 
 if TYPE_CHECKING:
@@ -30,7 +27,8 @@ class PdfplumberTextReader:
     """Read native text by page or by character centers inside layout regions.
 
     Coordinates match NativePdfLayoutAnalyzer: displayed crop, top-left origin,
-    points, including rotation and UserUnit. Page/region order is an extraction
+    points, including rotation and UserUnit. Text is read in the direction it is
+    written, sideways text on lines of its own. Page/region order is an extraction
     sequence, not a promise of semantic reading order. Images and annotation
     appearances are outside this worker's stored-character scope.
     """
@@ -38,6 +36,18 @@ class PdfplumberTextReader:
     @property
     def name(self) -> str:
         return "text_reader_pdfplumber"
+
+    async def read_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TextReadResult:
+        """``read``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.read, source, layout=layout, region_ids=region_ids
+        )
 
     def read(
         self,
@@ -86,28 +96,7 @@ class PdfplumberTextReader:
         layout: LayoutAnalysisResult | None,
         region_ids: Sequence[str] | None,
     ) -> tuple[LayoutRegion, ...] | None:
-        if layout is not None and not isinstance(layout, LayoutAnalysisResult):
-            raise TypeError("layout must be a LayoutAnalysisResult or None")
-        if region_ids is not None:
-            if layout is None:
-                raise ValueError("region_ids require a layout")
-            if isinstance(region_ids, (str, bytes)) or not isinstance(
-                region_ids, Sequence
-            ):
-                raise TypeError("region_ids must be a sequence of strings")
-            if any(not isinstance(identifier, str) for identifier in region_ids):
-                raise TypeError("region_ids must contain only strings")
-            if len(set(region_ids)) != len(region_ids):
-                raise ValueError("region_ids must not contain duplicates")
-        if layout is None:
-            return None
-        if layout.outcome not in ("success", "partial"):
-            raise ValueError("layout must contain a usable map")
-        regions = {region.id: region for region in layout.regions}
-        ids = tuple(regions) if region_ids is None else tuple(region_ids)
-        if set(ids) - regions.keys():
-            raise ValueError("region_ids must belong to the supplied layout")
-        return tuple(regions[identifier] for identifier in ids)
+        return select_text_regions(layout, region_ids)
 
     def _read_pdf(
         self,
@@ -197,9 +186,7 @@ class PdfplumberTextReader:
                         if not password
                         else FindingCode.INVALID_PASSWORD
                     )
-                    return self._failure(
-                        code, "PDF could not be opened with the supplied password."
-                    )
+                    return self._failure(code, password_message(password))
                 return self._failure(
                     FindingCode.DECODE_FAILED, "PDF could not be opened."
                 )
@@ -274,8 +261,6 @@ class PdfplumberTextReader:
         regions: list[LayoutRegion] | None,
         surfaces: dict[str, LayoutSurface],
     ) -> tuple[list[TextBlock], list[TextReadFinding], int]:
-        from pdfplumber.utils.text import extract_text
-
         crop, unit = displayed_crop(page)
         width, height = (crop[2] - crop[0]) * unit, (crop[3] - crop[1]) * unit
         page_index = page.page_number - 1
@@ -347,7 +332,7 @@ class PdfplumberTextReader:
                     )
                 )
                 continue
-            text = extract_text(unrotated_characters(assignments[index], page.rotation))
+            text = assembled_text(assignments[index])
             completed += 1
             if not text:
                 findings.append(

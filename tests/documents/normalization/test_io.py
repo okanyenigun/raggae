@@ -1,16 +1,19 @@
 """Shared resource handling without storage ownership or execution frameworks."""
 
-from dataclasses import dataclass
 import os
 
 import pytest
+from pydantic import BaseModel
 
-from raggae.documents.normalization import Artifact, SharedInputOutputHandler
+from raggae.documents.normalization import SharedInputOutputHandler
+from raggae.documents.shared.artifacts import Artifact
 
 
-@dataclass(frozen=True)
-class _Report:
+class _Report(BaseModel):
     outcome: str
+
+    def __init__(self, outcome: str) -> None:
+        super().__init__(outcome=outcome)
 
 
 @pytest.mark.parametrize("disk", [False, True])
@@ -27,13 +30,13 @@ def test_handler_closes_streams_and_returns_completed_content(disk, tmp_path):
             assert not destination.exists()
         return _Report("changed")
 
-    report, artifact = SharedInputOutputHandler().execute(
-        source=Artifact(data=b"original"), output_path=destination, transform=transform
+    result = SharedInputOutputHandler().execute(
+        source=b"original", output_path=destination, transform=transform
     )
-    assert report.outcome == "changed"
+    assert result.outcome == "changed"
     assert all(stream.closed for stream in streams)
-    assert artifact.read_bytes() == b"normalized"
-    assert artifact.path == destination
+    assert result.read_bytes() == b"normalized"
+    assert result.path == destination
     assert not list(tmp_path.glob(".raggae-*.part"))
 
 
@@ -41,21 +44,24 @@ def test_handler_closes_streams_and_returns_completed_content(disk, tmp_path):
 @pytest.mark.parametrize("outcome", ["failed", "no_change"])
 def test_non_changed_output_is_discarded_and_streams_are_closed(disk, outcome, tmp_path):
     streams = []
-    original = Artifact(data=b"original")
+    original = b"original"
 
     def transform(source, output):
         streams.extend((source, output))
         output.write(b"partial output, never publish")
         return _Report(outcome)
 
-    report, artifact = SharedInputOutputHandler().execute(
+    result = SharedInputOutputHandler().execute(
         source=original,
         output_path=tmp_path / "result.txt" if disk else None,
         transform=transform,
     )
-    assert report.outcome == outcome
+    assert result.outcome == outcome
     assert all(stream.closed for stream in streams)
-    assert artifact is (original if outcome == "no_change" else None)
+    if outcome == "no_change":
+        assert result.data is original
+    else:
+        assert result.data is result.path is None
     assert not list(tmp_path.iterdir())
 
 
@@ -71,7 +77,7 @@ def test_errors_propagate_after_partial_output_is_removed(disk, error, tmp_path)
 
     with pytest.raises(type(error)) as raised:
         SharedInputOutputHandler().execute(
-            source=Artifact(data=b"original"),
+            source=b"original",
             output_path=tmp_path / "result.txt" if disk else None,
             transform=transform,
         )
@@ -93,7 +99,7 @@ def test_existing_destinations_are_preserved_before_transform(tmp_path, dangling
 
     with pytest.raises(FileExistsError):
         SharedInputOutputHandler().execute(
-            source=Artifact(data=b"original"), output_path=destination, transform=forbidden
+            source=b"original", output_path=destination, transform=forbidden
         )
     if dangling_symlink:
         assert destination.is_symlink()
@@ -112,7 +118,7 @@ def test_destination_created_during_processing_is_not_overwritten(tmp_path):
 
     with pytest.raises(FileExistsError):
         SharedInputOutputHandler().execute(
-            source=Artifact(data=b"original"), output_path=destination, transform=transform
+            source=b"original", output_path=destination, transform=transform
         )
     assert destination.read_bytes() == b"another caller's file"
     assert list(tmp_path.iterdir()) == [destination]
@@ -133,7 +139,7 @@ def test_publication_failure_closes_streams_and_removes_staging(tmp_path, monkey
     monkeypatch.setattr("raggae.documents.normalization.io.os.link", cannot_publish)
     with pytest.raises(OSError) as raised:
         SharedInputOutputHandler().execute(
-            source=Artifact(data=b"original"),
+            source=b"original",
             output_path=tmp_path / "result.txt", transform=transform,
         )
     assert raised.value is error
@@ -143,7 +149,7 @@ def test_publication_failure_closes_streams_and_removes_staging(tmp_path, monkey
 
 @pytest.mark.parametrize("missing_source", [False, True])
 def test_missing_paths_do_not_leave_output(missing_source, tmp_path):
-    source = Artifact(path=tmp_path / "missing.txt") if missing_source else Artifact(data=b"original")
+    source = tmp_path / "missing.txt" if missing_source else b"original"
     destination = tmp_path / "result.txt" if missing_source else tmp_path / "missing" / "result.txt"
     with pytest.raises(FileNotFoundError):
         SharedInputOutputHandler().execute(
@@ -164,7 +170,7 @@ def test_source_must_be_a_seekable_regular_file(source_kind, tmp_path):
         path.mkdir()
     with pytest.raises(ValueError, match="regular file"):
         SharedInputOutputHandler().execute(
-            source=Artifact(path=path), output_path=tmp_path / "result.txt",
+            source=path, output_path=tmp_path / "result.txt",
             transform=lambda source, output: _Report("changed"),
         )
     assert list(tmp_path.iterdir()) == [path]
@@ -173,16 +179,16 @@ def test_source_must_be_a_seekable_regular_file(source_kind, tmp_path):
 def test_unknown_outcome_does_not_publish_output(tmp_path):
     with pytest.raises(ValueError, match="unknown outcome"):
         SharedInputOutputHandler().execute(
-            source=Artifact(data=b"original"), output_path=tmp_path / "result.txt",
+            source=b"original", output_path=tmp_path / "result.txt",
             transform=lambda source, output: _Report("invented"),
         )
     assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("source,output_path,transform", [
-    (b"raw", None, lambda source, output: _Report("changed")),
-    (Artifact(data=b"raw"), "path", lambda source, output: _Report("changed")),
-    (Artifact(data=b"raw"), None, None),
+    (Artifact(data=b"raw"), None, lambda source, output: _Report("changed")),
+    (b"raw", 7, lambda source, output: _Report("changed")),
+    (b"raw", None, None),
 ])
 def test_invalid_handler_arguments_are_rejected(source, output_path, transform):
     with pytest.raises(TypeError):

@@ -48,7 +48,11 @@ _OPERATIONS: dict[int, ImageOrientationOperation] = {
 
 
 class ImageOrientationReport(BaseModel):
-    """Transformation facts, without image bytes or storage lifecycle metadata."""
+    """Transformation facts, without image bytes or storage lifecycle metadata.
+
+    For a TIFF file with several pages, the orientation, operation and dimensions are
+    those of the first page that was turned, or of the first page when none was.
+    """
 
     model_config = ConfigDict(frozen=True)
 

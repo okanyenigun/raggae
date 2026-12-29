@@ -52,6 +52,61 @@ def make_pdf():
 
 
 @pytest.fixture
+def make_tagged_pdf():
+    """Tagged pages: marked content in each stream plus a structure tree.
+
+    `contents` holds one stream per page, marking content with
+    `/P <</MCID n>> BDC ... EMC`. `tree` lists elements in tree order, each as
+    (type, page index, MCIDs, child elements). `orphan=True` cuts every
+    element off from the tree root, which pdfplumber cannot parse.
+    """
+    def create(contents, tree, *, image=False, orphan=False):
+        with pikepdf.Pdf.new() as document, BytesIO() as output:
+            font = document.make_indirect(pikepdf.Dictionary(
+                Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1, BaseFont=pikepdf.Name.Helvetica,
+            ))
+            pages = []
+            for index, content in enumerate(contents):
+                page = document.add_blank_page(page_size=(300, 400))
+                page.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font))
+                if image:
+                    picture = document.make_stream(bytes([200, 50, 20]) * 4)
+                    picture.Type = pikepdf.Name.XObject
+                    picture.Subtype = pikepdf.Name.Image
+                    picture.Width = picture.Height = 2
+                    picture.BitsPerComponent = 8
+                    picture.ColorSpace = pikepdf.Name.DeviceRGB
+                    page.Resources.XObject = pikepdf.Dictionary(Im1=picture)
+                page.Contents = document.make_stream(content)
+                page.obj.StructParents = index
+                pages.append(page)
+            root = document.make_indirect(pikepdf.Dictionary(Type=pikepdf.Name.StructTreeRoot))
+            owners = [{} for _ in contents]
+
+            def build(spec, parent):
+                kind, page_index, mcids, children = spec
+                element = document.make_indirect(pikepdf.Dictionary(
+                    Type=pikepdf.Name.StructElem, S=pikepdf.Name("/" + kind), Pg=pages[page_index].obj,
+                ))
+                element.P = element if orphan else parent
+                for mcid in mcids:
+                    owners[page_index][mcid] = element
+                element.K = pikepdf.Array([*mcids, *(build(child, element) for child in children)])
+                return element
+
+            root.K = pikepdf.Array([build(spec, root) for spec in tree])
+            numbers = []
+            for page_index, owned in enumerate(owners):
+                numbers += [page_index, pikepdf.Array([owned.get(mcid) for mcid in range(max(owned, default=-1) + 1)])]
+            root.ParentTree = document.make_indirect(pikepdf.Dictionary(Nums=pikepdf.Array(numbers)))
+            document.Root.StructTreeRoot = root
+            document.Root.MarkInfo = pikepdf.Dictionary(Marked=True)
+            document.save(output)
+            return output.getvalue()
+    return create
+
+
+@pytest.fixture
 def invoice_pdf(make_pdf):
     return make_pdf((b"""
 BT /F1 14 Tf 30 380 Td (Report overview) Tj ET

@@ -1,11 +1,13 @@
 """Convert PDF pages to Markdown with Microsoft MarkItDown, one page at a time."""
 
+import asyncio
 import warnings
 from collections.abc import Sequence
 from io import BytesIO
 from pathlib import Path
 from stat import S_ISREG
 from typing import Any
+from ..utils.sources import reads_whole_documents
 from ..models import (
     FindingCode,
     TextBlock,
@@ -13,9 +15,11 @@ from ..models import (
     TextReadFinding,
     TextReadResult,
 )
+from ..utils.pdfminer_text import backend_errors, page_characters
 from ..utils.sources import failure, prepare_source
 from ...layout_analysis.models import LayoutAnalysisResult
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact, password_message
+from ...shared.pdf_geometry import main_turn, text_turn
 
 
 class MarkItDownPdfTextReader:
@@ -37,6 +41,19 @@ class MarkItDownPdfTextReader:
     def name(self) -> str:
         return "text_reader_markitdown_pdf"
 
+    async def read_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TextReadResult:
+        """``read``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.read, source, layout=layout, region_ids=region_ids
+        )
+
+    @reads_whole_documents
     def read(
         self,
         source: Path | str | bytes | Artifact,
@@ -106,9 +123,7 @@ class MarkItDownPdfTextReader:
                 if password
                 else FindingCode.PASSWORD_REQUIRED
             )
-            return self._failure(
-                code, "PDF could not be opened with the supplied password."
-            )
+            return self._failure(code, password_message(password))
         except (pikepdf.PdfError, ValueError, OSError):
             return self._failure(FindingCode.DECODE_FAILED, "PDF could not be opened.")
 
@@ -186,19 +201,39 @@ class MarkItDownPdfTextReader:
 
     @staticmethod
     def _single_page(pikepdf: Any, page: Any) -> bytes:
-        """A decrypted, standalone, unrotated copy of one page.
+        """A decrypted, standalone copy of one page, turned so that most text is upright.
 
-        The copy drops /Rotate so pdfminer groups text as written; on a rotated
-        page it would otherwise stack letters one per line. MarkItDown returns no
-        positions, so nothing else depends on rotation. The source is unchanged.
+        pdfminer stacks the letters of text that is not upright, one per line.
+        MarkItDown returns no positions, so nothing else depends on the page's
+        turn (/Rotate). The source is unchanged.
         """
-        with pikepdf.Pdf.new() as single, BytesIO() as output:
+        with pikepdf.Pdf.new() as single:
             single.pages.append(page)
             copy = single.pages[0]
-            if pikepdf.Name.Rotate in copy.obj:
-                del copy.obj[pikepdf.Name.Rotate]
-            single.save(output)
-            return output.getvalue()
+
+            def turned(turn: int) -> bytes:
+                copy.obj.Rotate = turn
+                with BytesIO() as output:
+                    single.save(output)
+                    return output.getvalue()
+
+            data = turned(0)
+            turn = MarkItDownPdfTextReader._text_turn(data)
+            return turned(360 - turn) if turn else data
+
+    @staticmethod
+    def _text_turn(data: bytes) -> int:
+        """The turn of most text on a PDF's only page; 0 when pdfminer cannot read it."""
+        from pdfminer.pdfpage import PDFPage
+
+        try:
+            return main_turn(
+                text_turn(character.matrix)
+                for page in PDFPage.get_pages(BytesIO(data))
+                for character in page_characters(page)
+            )
+        except backend_errors():
+            return 0
 
     @staticmethod
     def _cropped(page: Any) -> bool:

@@ -1,10 +1,12 @@
 """Remove known VBA parts and external relationships from OOXML ZIP packages."""
 
+import asyncio
+from pathlib import Path
 import copy
 import posixpath
 import zipfile
 from collections import Counter
-from typing import BinaryIO, Literal, Unpack, overload
+from typing import BinaryIO, Literal
 from urllib.parse import unquote
 from xml.etree import ElementTree as ET
 from .models import (
@@ -16,8 +18,7 @@ from .models import (
 )
 from ...io import SharedInputOutputHandler
 from ...utils import ooxml_relationship_part, resolve_ooxml_target
-from ...models import NormalizationRequest, NormalizationResult
-from ...request import NormalizationArguments, resolve_request
+from ...models import NormalizationResult, NormalizationSource
 
 
 _CT = "http://schemas.openxmlformats.org/package/2006/content-types"
@@ -40,29 +41,27 @@ class OoxmlActiveContentSanitizer:
     def name(self) -> str:
         return "normalization_ooxml_active_content"
 
-    @overload
-    def normalize(
-        self, request: NormalizationRequest
-    ) -> NormalizationResult[OoxmlActiveContentReport]: ...
-
-    @overload
-    def normalize(
-        self, **kwargs: Unpack[NormalizationArguments]
-    ) -> NormalizationResult[OoxmlActiveContentReport]: ...
+    async def normalize_async(
+        self,
+        source: NormalizationSource,
+        *,
+        output_path: Path | str | None = None,
+    ) -> NormalizationResult[OoxmlActiveContentReport]:
+        """``normalize``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.normalize, source, output_path=output_path)
 
     def normalize(
         self,
-        request: NormalizationRequest | None = None,
-        **kwargs: object,
+        source: NormalizationSource,
+        *,
+        output_path: Path | str | None = None,
     ) -> NormalizationResult[OoxmlActiveContentReport]:
-        request = resolve_request(request, kwargs)
-
-        report, artifact = self._io_handler.execute(
-            source=request.source,
-            output_path=request.output_path,
+        """Normalize ``source`` (a path or bytes) in memory, or into ``output_path`` when given."""
+        return self._io_handler.execute(
+            source=source,
+            output_path=output_path,
             transform=self._transform,
         )
-        return NormalizationResult(artifact=artifact, report=report)
 
     def _transform(
         self, source: BinaryIO, output: BinaryIO
@@ -165,10 +164,7 @@ class OoxmlActiveContentSanitizer:
                         root.remove(relationship)
                         removed[category] += 1
                         changed = True
-                    elif (
-                        resolve_ooxml_target(name, target)
-                        in discarded
-                    ):
+                    elif resolve_ooxml_target(name, target) in discarded:
                         root.remove(relationship)
                         changed = True
                 if changed:

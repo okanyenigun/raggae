@@ -1,10 +1,11 @@
 """PaddleOCR's standalone layout detector; no OCR or document pipeline."""
 
+import asyncio
 from importlib import import_module
 from pathlib import Path
 from PIL import Image
 from .labels import region_kind
-from ..base import LayoutDetection
+from .base import LayoutDetection
 
 
 class PaddleLayoutService:
@@ -33,6 +34,10 @@ class PaddleLayoutService:
             device=device,
             threshold=threshold,
         )
+
+    async def detect_async(self, image: Image.Image) -> tuple[LayoutDetection, ...]:
+        """``detect``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.detect, image)
 
     def detect(self, image: Image.Image) -> tuple[LayoutDetection, ...]:
         import numpy as np

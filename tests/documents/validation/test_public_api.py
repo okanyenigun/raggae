@@ -22,7 +22,8 @@ EXPORTS = {
     "OoxmlActiveContentProbe": "checks.active_content.ooxml",
     "PdfActiveContentProbe": "checks.active_content.pdf",
     "PdfCapabilityProbe": "checks.capability.pdf",
-    "DocumentInspector": "coordinator",
+    "DocumentInspector": "coordinators.inspector",
+    "Inspector": "coordinators.base",
     "Decision": "schemas.decision",
     "DecisionPolicy": "schemas.decision",
     "Severity": "schemas.result",
@@ -42,7 +43,7 @@ EXPORTS = {
 
 def test_all_lists_exactly_the_documented_exports_without_duplicates():
     assert set(validation.__all__) == set(EXPORTS)
-    assert len(validation.__all__) == len(EXPORTS) == 28
+    assert len(validation.__all__) == len(EXPORTS) == 29
 
 
 @pytest.mark.parametrize("name,module_suffix", EXPORTS.items())

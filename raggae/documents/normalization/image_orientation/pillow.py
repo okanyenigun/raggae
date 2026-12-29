@@ -1,7 +1,10 @@
 """Apply EXIF orientation to pixels, retaining the detected image format."""
 
+import asyncio
+from collections.abc import Iterator
+from pathlib import Path
 from PIL import Image, ImageOps, PngImagePlugin, TiffImagePlugin
-from typing import Any, BinaryIO, Literal, cast, Unpack, overload
+from typing import Any, BinaryIO, Literal, cast
 from .models import (
     ImageOrientationFinding,
     ImageOrientationIssue,
@@ -10,8 +13,8 @@ from .models import (
     _OPERATIONS,
 )
 from ..io import SharedInputOutputHandler
-from ..models import NormalizationRequest, NormalizationResult
-from ..request import NormalizationArguments, resolve_request
+from ..models import NormalizationResult, NormalizationSource
+from ..utils import IMAGE_DECODE_ERRORS, image_pages, save_image_pages
 
 
 # Pixel layout and encoded offsets must be regenerated after transforming pixels.
@@ -48,7 +51,10 @@ _TIFF_STRUCTURAL_TAGS = frozenset(
 
 
 class PillowImageOrientationNormalizer:
-    """Normalize single-frame JPEG, PNG, or TIFF; delegate storage to the handler."""
+    """Turn a JPEG, a PNG, or each page of a TIFF upright; delegate storage to the handler.
+
+    An animated PNG is refused.
+    """
 
     def __init__(self) -> None:
         self._io_handler = SharedInputOutputHandler()
@@ -57,34 +63,32 @@ class PillowImageOrientationNormalizer:
     def name(self) -> str:
         return "normalization_pillow_image_orientation"
 
-    @overload
-    def normalize(
-        self, request: NormalizationRequest
-    ) -> NormalizationResult[ImageOrientationReport]: ...
-
-    @overload
-    def normalize(
-        self, **kwargs: Unpack[NormalizationArguments]
-    ) -> NormalizationResult[ImageOrientationReport]: ...
+    async def normalize_async(
+        self,
+        source: NormalizationSource,
+        *,
+        output_path: Path | str | None = None,
+    ) -> NormalizationResult[ImageOrientationReport]:
+        """``normalize``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.normalize, source, output_path=output_path)
 
     def normalize(
         self,
-        request: NormalizationRequest | None = None,
-        **kwargs: object,
+        source: NormalizationSource,
+        *,
+        output_path: Path | str | None = None,
     ) -> NormalizationResult[ImageOrientationReport]:
-        request = resolve_request(request, kwargs)
-
-        report, artifact = self._io_handler.execute(
-            source=request.source,
-            output_path=request.output_path,
+        """Normalize ``source`` (a path or bytes) in memory, or into ``output_path`` when given."""
+        return self._io_handler.execute(
+            source=source,
+            output_path=output_path,
             transform=self._transform,
         )
-        return NormalizationResult(report=report, artifact=artifact)
 
     def _transform(self, source: BinaryIO, output: BinaryIO) -> ImageOrientationReport:
         try:
             image = Image.open(source)
-        except (Image.DecompressionBombError, OSError, SyntaxError, ValueError):
+        except IMAGE_DECODE_ERRORS:
             return self._failure(
                 ImageOrientationFinding.DECODE_FAILED, "Image could not be decoded."
             )
@@ -97,65 +101,84 @@ class PillowImageOrientationNormalizer:
                         "Only JPEG, PNG, and TIFF orientation is supported.",
                     )
                 image_format = cast(Literal["JPEG", "PNG", "TIFF"], image.format)
-                if getattr(image, "n_frames", 1) != 1:
+                count = getattr(image, "n_frames", 1)
+                if count != 1 and image_format != "TIFF":
                     return self._failure(
                         ImageOrientationFinding.MULTIPLE_FRAMES,
                         "Multi-frame images are not rewritten; no frames were discarded.",
                     )
-                dimensions = image.size
-                if image_format == "TIFF":
-                    # The decoder may expose the post-orientation size already.
-                    tiff_source = cast(TiffImagePlugin.TiffImageFile, image)
-                    dimensions = (tiff_source.tag_v2[256], tiff_source.tag_v2[257])
-                orientation = image.getexif().get(274)
-                if orientation is not None and (
-                    not isinstance(orientation, int)
-                    or isinstance(orientation, bool)
-                    or orientation not in range(1, 9)
-                ):
-                    return self._failure(
-                        ImageOrientationFinding.INVALID_ORIENTATION,
-                        "EXIF orientation must be an integer from 1 through 8.",
-                    )
-                # Load even for no-change: malformed pixel data is not a success.
-                image.load()
-                if orientation in (None, 1):
-                    return ImageOrientationReport(
-                        outcome=ImageOrientationOutcome.NO_CHANGE,
-                        image_format=image_format,
-                        source_orientation=orientation,
-                        input_dimensions=dimensions,
-                    )
-                # Pillow applies TIFF orientation during decoding: do not do it twice.
-                normalized = (
-                    image.copy()
-                    if image_format == "TIFF"
-                    else ImageOps.exif_transpose(image)
-                )
-            except (Image.DecompressionBombError, OSError, SyntaxError, ValueError):
+                pages: list[tuple[int | None, tuple[int, int]]] = []
+                for page in image_pages(image):
+                    dimensions = page.size
+                    if image_format == "TIFF":
+                        # The decoder may expose the post-orientation size already.
+                        tiff_source = cast(TiffImagePlugin.TiffImageFile, page)
+                        dimensions = (tiff_source.tag_v2[256], tiff_source.tag_v2[257])
+                    orientation = page.getexif().get(274)
+                    if orientation is not None and (
+                        not isinstance(orientation, int)
+                        or isinstance(orientation, bool)
+                        or orientation not in range(1, 9)
+                    ):
+                        return self._failure(
+                            ImageOrientationFinding.INVALID_ORIENTATION,
+                            "EXIF orientation must be an integer from 1 through 8.",
+                        )
+                    # Load even for no-change: malformed pixel data is not a success.
+                    page.load()
+                    pages.append((orientation, dimensions))
+            except IMAGE_DECODE_ERRORS:
                 return self._failure(
                     ImageOrientationFinding.DECODE_FAILED, "Image could not be decoded."
                 )
-
-            with normalized:
-                normalized.format = image_format
-                try:
-                    options = self._save_options(normalized, image, image_format)
-                    normalized.save(output, format=image_format, **options)
-                except (KeyError, TypeError, ValueError):
-                    return self._failure(
-                        ImageOrientationFinding.ENCODE_FAILED,
-                        "Normalized image could not be encoded.",
-                    )
-                # Destination OSError propagates; the handler cleans incomplete output.
+            turned = [page for page in pages if page[0] not in (None, 1)]
+            orientation, dimensions = (turned or pages)[0]
+            if orientation in (None, 1):
                 return ImageOrientationReport(
-                    outcome=ImageOrientationOutcome.CHANGED,
+                    outcome=ImageOrientationOutcome.NO_CHANGE,
                     image_format=image_format,
                     source_orientation=orientation,
-                    applied_operation=_OPERATIONS[orientation],
                     input_dimensions=dimensions,
-                    output_dimensions=normalized.size,
                 )
+
+            try:
+                save_image_pages(
+                    output, self._upright(image, image_format), image_format, count
+                )
+            except (KeyError, TypeError, ValueError):
+                return self._failure(
+                    ImageOrientationFinding.ENCODE_FAILED,
+                    "Normalized image could not be encoded.",
+                )
+            # Destination OSError propagates; the handler cleans incomplete output.
+            width, height = dimensions
+            return ImageOrientationReport(
+                outcome=ImageOrientationOutcome.CHANGED,
+                image_format=image_format,
+                source_orientation=orientation,
+                applied_operation=_OPERATIONS[orientation],
+                input_dimensions=dimensions,
+                output_dimensions=(height, width)
+                if orientation >= 5
+                else (width, height),
+            )
+
+    @staticmethod
+    def _upright(
+        image: Image.Image, image_format: str
+    ) -> Iterator[tuple[Image.Image, dict[str, Any]]]:
+        """Each page turned upright, with the options to save it."""
+        for page in image_pages(image):
+            page.load()
+            # Pillow applies TIFF orientation during decoding: do not do it twice.
+            normalized = (
+                page.copy() if image_format == "TIFF" else ImageOps.exif_transpose(page)
+            )
+            normalized.format = image_format
+            options = PillowImageOrientationNormalizer._save_options(
+                normalized, page, image_format
+            )
+            yield normalized, options
 
     @staticmethod
     def _save_options(

@@ -1,5 +1,6 @@
 """Pictures written inside a Markdown document, with markdown-it-py."""
 
+import asyncio
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, get_args
@@ -10,15 +11,30 @@ from ..models import (
     ImageFindingCode,
 )
 from ..utils import (
-    HTML_PICTURE,
+    empty_region,
     failure,
+    finding,
     finish,
+    nothing_selected,
     picture_at,
-    prepare_source,
     read_source,
+    select_image_regions,
+    unresolved,
 )
-from ...layout_analysis.models import LayoutAnalysisResult
-from ...normalization.artifacts import Artifact
+from ...layout_analysis.models import LayoutAnalysisResult, LayoutRegion
+from ...shared.artifacts import Artifact
+from ...shared.markdown_text import (
+    HTML_PICTURE,
+    Place,
+    inside,
+    locate,
+    owned,
+    picture_parser,
+    pictures,
+    placed,
+    source_lines,
+)
+from ...shared.sources import as_artifact
 from ...normalization.models import TextEncoding
 
 
@@ -41,8 +57,14 @@ class MarkdownImageExtractor:
     Markdown are not read (``unsupported_content``).
 
     The source is decoded with ``encoding`` (UTF-8 by default), never guessed.
-    Markdown has no layout regions, so any layout is refused before the source
-    is opened.
+
+    With a layout: the pictures in each requested region, located as
+    ``MarkdownLayoutAnalyzer`` locates them, by source lines and position within
+    them. Without ``region_ids`` only image regions are used; explicit
+    ``region_ids`` of any kind give the pictures inside them. The innermost
+    selected region owns a picture; regions with the same location are both
+    refused (``selection_overlap``); a picture region that is not in this
+    document gets ``region_unresolved``, and lines without a picture ``empty``.
     """
 
     _INFORMATIONAL = frozenset(
@@ -66,6 +88,18 @@ class MarkdownImageExtractor:
     def name(self) -> str:
         return "image_extractor_markdown"
 
+    async def extract_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> ImageExtractResult:
+        """``extract``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.extract, source, layout=layout, region_ids=region_ids
+        )
+
     def extract(
         self,
         source: Path | str | bytes | Artifact,
@@ -73,19 +107,11 @@ class MarkdownImageExtractor:
         layout: LayoutAnalysisResult | None = None,
         region_ids: Sequence[str] | None = None,
     ) -> ImageExtractResult:
-        prepared = prepare_source(
-            source,
-            extractor=self.name,
-            layout=layout,
-            region_ids=region_ids,
-            unsupported_message=(
-                "Markdown has no layout regions; MarkdownImageExtractor reads whole "
-                "documents."
-            ),
-        )
-        if isinstance(prepared, ImageExtractResult):
-            return prepared
-        data = read_source(prepared, self.name, allow_empty=True)
+        artifact = as_artifact(source)
+        selected = select_image_regions(layout, region_ids)
+        if selected == ():
+            return nothing_selected(self.name, explicit=region_ids is not None)
+        data = read_source(artifact, self.name, allow_empty=True)
         if isinstance(data, ImageExtractResult):
             return data
         try:
@@ -97,42 +123,28 @@ class MarkdownImageExtractor:
                 "Source could not be decoded using the configured encoding.",
             )
         try:
-            from markdown_it import MarkdownIt
+            tokens = picture_parser().parse(text)
         except ImportError as error:
             raise ImportError(
                 "Markdown image extraction requires: pip install 'raggae[text-markdown]'"
             ) from error
-        parser = MarkdownIt("commonmark").enable(["table", "strikethrough"])
-        # Both defaults protect rendered HTML; nothing is rendered or fetched here.
-        parser.validateLink = lambda url: True
-        parser.normalizeLink = lambda url: url
+        written = pictures(tokens)
+        html = [
+            place
+            for token, place in placed(tokens)
+            if token.type in ("html_block", "html_inline")
+            and HTML_PICTURE.search(token.content)
+        ]
+        if selected is not None:
+            return self._regions(written, html, len(source_lines(text)), selected)
 
         images: list[ExtractedImage] = []
         findings: list[ImageExtractFinding] = []
-        found = 0
-        html_pictures = False
-        for token in MarkdownImageExtractor._tokens(parser.parse(text)):
-            if token.type in ("html_block", "html_inline"):
-                html_pictures = html_pictures or bool(
-                    HTML_PICTURE.search(token.content)
-                )
-            elif token.type == "image":
-                found += 1
-                extracted = picture_at(
-                    str(token.attrs.get("src", "")), alt_text=token.content
-                )
-                if isinstance(extracted, ExtractedImage):
-                    images.append(extracted)
-                else:
-                    findings.append(extracted)
-        if html_pictures:
-            findings.append(
-                ImageExtractFinding(
-                    code=ImageFindingCode.UNSUPPORTED_CONTENT,
-                    message="Pictures written as HTML inside the Markdown were not read.",
-                )
-            )
-        if not found:
+        for token, _ in written:
+            self._read(token, None, images, findings)
+        if html:
+            findings.append(self._html_pictures())
+        if not written:
             findings.append(
                 ImageExtractFinding(
                     code=ImageFindingCode.EMPTY, message="No pictures in the document."
@@ -140,14 +152,55 @@ class MarkdownImageExtractor:
             )
         return finish(self.name, images, findings, 1, self._INFORMATIONAL)
 
+    def _regions(
+        self,
+        written: list[tuple[Any, Place]],
+        html: list[Place],
+        line_count: int,
+        selected: tuple[LayoutRegion, ...],
+    ) -> ImageExtractResult:
+        usable, problems = locate(selected, line_count, pictures=True)
+        places = [place for _, place in usable]
+        images: list[ExtractedImage] = []
+        findings = [
+            finding(ImageFindingCode(code), message, 0, region.id)
+            for region, code, message in problems
+        ]
+        parts = owned(places, [place for _, place in written])
+        completed = 0
+        for (region, place), positions in zip(usable, parts, strict=True):
+            if place[2] is not None and not positions:
+                # The region is one picture, and these lines hold no such picture.
+                findings.append(unresolved(region.id, 0))
+                continue
+            completed += 1
+            for position in positions:
+                self._read(written[position][0], region.id, images, findings)
+            if not any(inside(at, place) for _, at in written):
+                findings.append(empty_region(region.id, 0))
+        if any(owned(places, html)):
+            findings.append(self._html_pictures())
+        return finish(self.name, images, findings, completed, self._INFORMATIONAL)
+
     @staticmethod
-    def _tokens(tokens: list[Any]) -> list[Any]:
-        """Every token in document order, inline children included."""
-        flat: list[Any] = []
-        pending = list(reversed(tokens))
-        while pending:
-            token = pending.pop()
-            flat.append(token)
-            if token.children:
-                pending.extend(reversed(token.children))
-        return flat
+    def _read(
+        token: Any,
+        region_id: str | None,
+        images: list[ExtractedImage],
+        findings: list[ImageExtractFinding],
+    ) -> None:
+        """Add one picture to ``images``, or a finding saying why it has no file."""
+        extracted = picture_at(
+            str(token.attrs.get("src", "")), alt_text=token.content
+        ).model_copy(update={"region_id": region_id})
+        if isinstance(extracted, ExtractedImage):
+            images.append(extracted)
+        else:
+            findings.append(extracted)
+
+    @staticmethod
+    def _html_pictures() -> ImageExtractFinding:
+        return ImageExtractFinding(
+            code=ImageFindingCode.UNSUPPORTED_CONTENT,
+            message="Pictures written as HTML inside the Markdown were not read.",
+        )

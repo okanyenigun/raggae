@@ -19,7 +19,7 @@ class EncryptionFinding(StrEnum):
 class EncryptionPolicy(BaseModel):
     """Which encrypted documents are in scope."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     accept_password_protected: bool = Field(
         default=True,

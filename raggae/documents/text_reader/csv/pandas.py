@@ -1,10 +1,12 @@
 """Read CSV with pandas, one labelled row per block, with values kept as text."""
 
+import asyncio
 import io
 import warnings
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from ..utils.sources import reads_whole_documents
 from ..utils.sources import failure, prepare_source, read_source_text, require_encoding
 from ..models import FindingCode, TextBlock, TextReadFinding, TextReadResult
 from ..utils.pandas_tables import (
@@ -15,7 +17,7 @@ from ..utils.pandas_tables import (
     row_text,
 )
 from ...layout_analysis.models import LayoutAnalysisResult
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact
 from ...normalization.models import TextEncoding
 
 
@@ -52,6 +54,19 @@ class PandasCsvTextReader:
     def name(self) -> str:
         return "text_reader_pandas_csv"
 
+    async def read_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TextReadResult:
+        """``read``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.read, source, layout=layout, region_ids=region_ids
+        )
+
+    @reads_whole_documents
     def read(
         self,
         source: Path | str | bytes | Artifact,

@@ -1,5 +1,6 @@
 """Pictures written inside an HTML document, with BeautifulSoup."""
 
+import asyncio
 import warnings
 from collections.abc import Sequence
 from pathlib import Path
@@ -28,7 +29,7 @@ from ...layout_analysis.models import (
     LayoutAnalysisResult,
     LayoutRegion,
 )
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact
 from ...normalization.models import TextEncoding
 from ...shared.sources import as_artifact
 
@@ -94,6 +95,18 @@ class HtmlImageExtractor:
     @property
     def name(self) -> str:
         return "image_extractor_html"
+
+    async def extract_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> ImageExtractResult:
+        """``extract``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.extract, source, layout=layout, region_ids=region_ids
+        )
 
     def extract(
         self,

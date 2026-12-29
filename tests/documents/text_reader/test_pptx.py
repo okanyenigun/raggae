@@ -23,7 +23,7 @@ from raggae.documents.layout_analysis import (
 )
 from raggae.documents.layout_analysis.models import PptxShapeLocation, PptxSlideLocation
 from raggae.documents.layout_analysis.region_discovery.pptx import PptxLayoutAnalyzer
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.text_reader import PptxTextReader, TextReader, TextReadResult
 
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -276,15 +276,15 @@ def test_charts_are_skipped_with_a_finding_and_connectors_silently():
     ]
 
 
-def test_speaker_notes_are_reported_by_default_and_read_on_request():
+def test_speaker_notes_are_read_unless_turned_off():
     presentation = deck(["Slide one"], ["Slide two"])
     presentation.slides[0].notes_slide.notes_text_frame.text = "Mention the discount"
     presentation.slides[1].notes_slide.notes_text_frame.text = "   "
-    default = read(presentation)
-    assert pages(default) == [(0, "Slide one"), (1, "Slide two")]
-    assert [(f.code, f.page_index) for f in default.findings] == [("notes_unread", 0)]
-    assert "discount" not in default.model_dump_json()
-    with_notes = read(presentation, notes=True)
+    without = read(presentation, notes=False)
+    assert pages(without) == [(0, "Slide one"), (1, "Slide two")]
+    assert [(f.code, f.page_index) for f in without.findings] == [("notes_unread", 0)]
+    assert "discount" not in without.model_dump_json()
+    with_notes = read(presentation)
     assert with_notes.outcome == "success" and not with_notes.findings
     assert pages(with_notes) == [
         (0, "Slide one"),
@@ -484,8 +484,8 @@ def test_layout_regions_from_the_slide_analyzer_are_read(report):
 
 def test_selecting_all_regions(report):
     data, layout = report
-    result = PptxTextReader(notes=True).read(data, layout=layout)
-    assert result.outcome == "partial"  # The chart region cannot be read.
+    result = PptxTextReader(notes=True).read(data, layout=layout, region_ids=[r.id for r in layout.regions])
+    assert result.outcome == "partial"  # The chart region has no text; the table extractor reads its numbers.
     assert sorted(texts(result)) == sorted(
         ["Coverage", "Part | Years\nMotor | 2", "motor photo", "Grouped note", "Backup"]
     )
@@ -493,7 +493,7 @@ def test_selecting_all_regions(report):
     found = [(f.code, f.region_id, f.page_index) for f in result.findings]
     assert (
         "selection_unsupported",
-        region(layout, "unknown").id,
+        region(layout, "table", 1).id,
         0,
     ) in found
     assert ("hidden_slide", None, 1) in found

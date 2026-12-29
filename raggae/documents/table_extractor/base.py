@@ -5,13 +5,21 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 from .models import TableExtractResult
 from ..layout_analysis.models import LayoutAnalysisResult
-from ..normalization.artifacts import Artifact
+from ..shared.artifacts import Artifact
 
 
 @runtime_checkable
 class TableExtractor(Protocol):
     @property
     def name(self) -> str: ...
+
+    async def extract_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TableExtractResult: ...
 
     def extract(
         self,

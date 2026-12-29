@@ -1,5 +1,7 @@
+import asyncio
 import pikepdf
 from pathlib import Path
+from typing import Any
 from .policy import PdfLimits, ResourceFinding
 from ..utils import require_path, applicability, unreadable, make_finding
 from ...schemas.result import CheckOutcome, FactValue, Finding
@@ -12,10 +14,24 @@ class PdfResourceProbe:
 
     The page count is checked first, so a document declaring fifty thousand pages
     is refused before anything walks fifty thousand pages.
+
+    Configure it with a ``PdfLimits``, or with the policy's fields as keywords
+    (``PdfResourceProbe(max_pages=500)``), not both.
     """
 
-    def __init__(self, policy: PdfLimits | None = None) -> None:
-        self._policy = policy or PdfLimits()
+    def __init__(self, policy: PdfLimits | None = None, **settings: Any) -> None:
+        if policy is not None and settings:
+            raise TypeError("pass a PdfLimits or its fields as keywords, not both")
+        self._policy = policy if policy is not None else PdfLimits(**settings)
+
+    async def check_async(
+        self,
+        path: Path,
+        detected_format: str | None = None,
+        password: str | None = None,
+    ) -> CheckOutcome:
+        """``check``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.check, path, detected_format, password)
 
     def check(
         self,

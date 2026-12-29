@@ -12,9 +12,10 @@ import sys
 import pytest
 
 from raggae.documents.layout_analysis import (
-    LayoutAnalysisResult, LayoutAnalyzer, NativePdfLayoutAnalyzer,
+    LayoutAnalysisResult, RegionAnalyzer, NativePdfLayoutAnalyzer,
 )
-from raggae.documents.normalization import Artifact, PdfDecryptionNormalizer
+from raggae.documents.normalization import PdfDecryptionNormalizer
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.validation import DocumentInspector
 
 
@@ -27,13 +28,14 @@ def test_public_import_does_not_require_optional_backend():
     script = """
 import builtins
 original = builtins.__import__
-def guarded(name, *args, **kwargs):
-    if name.split('.')[0] in ('pdfplumber', 'pdfminer'):
+def guarded(name, globals=None, locals=None, fromlist=(), level=0):
+    # Only the real libraries: raggae's own text_reader/pdf/pdfminer.py is a relative import.
+    if level == 0 and name.split('.')[0] in ('pdfplumber', 'pdfminer'):
         raise ImportError('backend deliberately unavailable')
-    return original(name, *args, **kwargs)
+    return original(name, globals, locals, fromlist, level)
 builtins.__import__ = guarded
-from raggae.documents.layout_analysis import NativePdfLayoutAnalyzer, LayoutAnalyzer
-assert isinstance(NativePdfLayoutAnalyzer(), LayoutAnalyzer)
+from raggae.documents.layout_analysis import NativePdfLayoutAnalyzer, RegionAnalyzer
+assert isinstance(NativePdfLayoutAnalyzer(), RegionAnalyzer)
 """
     result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
@@ -53,13 +55,17 @@ def test_sources_and_call_styles_preserve_file(
     worker = NativePdfLayoutAnalyzer()
     source = sources[source_kind]
     result = worker.analyze(source) if positional_source else worker.analyze(source=source)
-    assert isinstance(worker, LayoutAnalyzer)
+    assert isinstance(worker, RegionAnalyzer)
     assert worker.name == "layout_analysis_native_pdf"
     assert result.outcome == "success"
     assert Counter(region.kind for region in result.regions) == {"text": 3, "table": 1, "image": 1}
     assert path.read_bytes() == invoice_pdf
     assert list(tmp_path.iterdir()) == [path]
-    assert all(region.native_order is None for region in result.regions)
+    # Untagged: text and table regions follow drawing order; the image has no stream position.
+    assert sorted((region.native_order, region.kind) for region in result.regions if region.kind != "image") == [
+        (0, "text"), (1, "text"), (2, "text"), (3, "table"),
+    ]
+    assert [region.native_order for region in result.regions if region.kind == "image"] == [None]
     assert "Report overview" not in result.model_dump_json()
     assert LayoutAnalysisResult.model_validate_json(result.model_dump_json()) == result
 
@@ -142,16 +148,15 @@ def test_password_and_normalized_artifact_both_work(pdfplumber, make_pdf, tmp_pa
     path = tmp_path / "protected.pdf"
     path.write_bytes(source)
     protected = Artifact(path=path, password=password)
-    inspector = DocumentInspector()
-    assert inspector.validate(protected) == inspector.validate(path, password=password)
+    assert DocumentInspector().validate(path, password=password).accepted
     worker = NativePdfLayoutAnalyzer()
     direct = worker.analyze(source=protected)
-    normalized = PdfDecryptionNormalizer().normalize(source=protected, output_path=None)
+    normalized = PdfDecryptionNormalizer().normalize(path, password=password)
     assert normalized.outcome == "changed"
-    assert normalized.artifact.password is None
     assert protected.password == password
     assert path.read_bytes() == source
-    assert worker.analyze(source=normalized.artifact) == direct
+    assert normalized.data is not None
+    assert worker.analyze(source=normalized.data) == direct
     assert direct.outcome == "success" and len(direct.regions) == 1
 
 
@@ -245,3 +250,100 @@ def test_bad_call_styles_fail_before_reading():
 def test_bad_limits_are_caller_errors(field, value):
     with pytest.raises((TypeError, ValueError)):
         NativePdfLayoutAnalyzer(policy=PdfLayoutPolicy(**{field: value}))
+
+
+def text_orders(pdfplumber, source, result):
+    """Each text region's text mapped to its native_order."""
+    with pdfplumber.open(BytesIO(source)) as document:
+        return {
+            document.pages[int(region.surface_id.split("-")[1]) - 1].crop(region.bbox).extract_text(): region.native_order
+            for region in result.regions
+            if region.kind == "text"
+        }
+
+
+def test_tag_order_wins_over_drawing_order(pdfplumber, make_tagged_pdf):
+    source = make_tagged_pdf(
+        [b"/P <</MCID 0>> BDC BT /F1 12 Tf 30 360 Td (Drawn first at the top) Tj ET EMC "
+         b"/P <</MCID 1>> BDC BT /F1 12 Tf 30 200 Td (Drawn second lower down) Tj ET EMC"],
+        [("Document", 0, [], [("P", 0, [1], []), ("P", 0, [0], [])])],
+    )
+    result = NativePdfLayoutAnalyzer().analyze(source)
+    assert result.outcome == "success"
+    assert text_orders(pdfplumber, source, result) == {"Drawn second lower down": 0, "Drawn first at the top": 1}
+
+
+def test_regions_sharing_one_tagged_element_follow_stream_order(pdfplumber, make_tagged_pdf):
+    source = make_tagged_pdf(
+        [b"/P <</MCID 0>> BDC BT /F1 12 Tf 30 200 Td (Lower block drawn first) Tj ET "
+         b"BT /F1 12 Tf 30 360 Td (Upper block drawn second) Tj ET EMC"],
+        [("P", 0, [0], [])],
+    )
+    result = NativePdfLayoutAnalyzer().analyze(source)
+    assert text_orders(pdfplumber, source, result) == {"Lower block drawn first": 0, "Upper block drawn second": 1}
+
+
+def test_artifacts_and_untagged_text_have_no_native_order(pdfplumber, make_tagged_pdf):
+    source = make_tagged_pdf(
+        [b"/P <</MCID 0>> BDC BT /F1 12 Tf 30 360 Td (Tagged paragraph) Tj ET EMC "
+         b"/Artifact BMC BT /F1 8 Tf 30 20 Td (Running footer) Tj ET EMC "
+         b"BT /F1 12 Tf 30 200 Td (Untagged paragraph) Tj ET"],
+        [("P", 0, [0], [])],
+    )
+    result = NativePdfLayoutAnalyzer().analyze(source)
+    assert text_orders(pdfplumber, source, result) == {
+        "Tagged paragraph": 0, "Running footer": None, "Untagged paragraph": None,
+    }
+
+
+def test_tag_positions_continue_across_pages(pdfplumber, make_tagged_pdf):
+    source = make_tagged_pdf(
+        [b"/P <</MCID 0>> BDC BT /F1 12 Tf 30 360 Td (First page) Tj ET EMC "
+         b"/P <</MCID 1>> BDC BT /F1 12 Tf 30 200 Td (First page end) Tj ET EMC",
+         b"BT /F1 12 Tf 30 360 Td (Untagged second page title) Tj ET "
+         b"/P <</MCID 0>> BDC BT /F1 12 Tf 30 200 Td (Second page) Tj ET EMC"],
+        [("P", 0, [0], []), ("P", 0, [1], []), ("P", 1, [0], [])],
+    )
+    result = NativePdfLayoutAnalyzer().analyze(source)
+    assert text_orders(pdfplumber, source, result) == {
+        "First page": 0, "First page end": 1, "Untagged second page title": None, "Second page": 2,
+    }
+
+
+def test_tagged_image_uses_its_own_content_id(pdfplumber, make_tagged_pdf):
+    source = make_tagged_pdf(
+        [b"/P <</MCID 0>> BDC BT /F1 12 Tf 30 360 Td (Caption above) Tj ET EMC "
+         b"/Figure <</MCID 1>> BDC q 40 0 0 40 30 200 cm /Im1 Do Q EMC"],
+        [("Figure", 0, [1], []), ("P", 0, [0], [])],
+        image=True,
+    )
+    result = NativePdfLayoutAnalyzer().analyze(source)
+    assert {region.kind: region.native_order for region in result.regions} == {"image": 0, "text": 1}
+
+
+def test_unreadable_tag_structure_is_reported_without_losing_regions(pdfplumber, make_tagged_pdf):
+    source = make_tagged_pdf(
+        [b"/P <</MCID 0>> BDC BT /F1 12 Tf 30 360 Td (Still found) Tj ET EMC"],
+        [("P", 0, [0], [])],
+        orphan=True,
+    )
+    result = NativePdfLayoutAnalyzer().analyze(source)
+    assert result.outcome == "partial"
+    assert [(finding.code, finding.surface_id) for finding in result.findings] == [
+        ("layout.pdf.structure_unreadable", "page-1"),
+    ]
+    assert text_orders(pdfplumber, source, result) == {"Still found": None}
+
+
+def test_untagged_pdf_regions_follow_drawing_order(pdfplumber, make_pdf):
+    source = make_pdf((
+        b"BT /F1 12 Tf 30 200 Td (Lower text drawn first) Tj ET "
+        b"BT /F1 12 Tf 30 360 Td (Upper text drawn second) Tj ET "
+        b"q 40 0 0 40 200 300 cm /Im1 Do Q",
+        b"BT /F1 12 Tf 30 360 Td (Next page) Tj ET",
+    ), image=True)
+    result = NativePdfLayoutAnalyzer().analyze(source)
+    assert text_orders(pdfplumber, source, result) == {
+        "Lower text drawn first": 0, "Upper text drawn second": 1, "Next page": 2,
+    }
+    assert [region.native_order for region in result.regions if region.kind == "image"] == [None]

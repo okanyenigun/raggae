@@ -1,4 +1,6 @@
+import asyncio
 from pathlib import Path
+from typing import Any
 from .policy import TextLimits, ResourceFinding
 from ..utils import (
     require_path,
@@ -19,10 +21,24 @@ class TextResourceProbe:
     Depth is counted by scanning brackets, not by parsing. Parsing is what the
     limit exists to protect: ``json.loads`` on deeply nested input exhausts the
     interpreter's stack before any limit could be applied.
+
+    Configure it with a ``TextLimits``, or with the policy's fields as keywords
+    (``TextResourceProbe(max_nesting_depth=50)``), not both.
     """
 
-    def __init__(self, policy: TextLimits | None = None) -> None:
-        self._policy = policy or TextLimits()
+    def __init__(self, policy: TextLimits | None = None, **settings: Any) -> None:
+        if policy is not None and settings:
+            raise TypeError("pass a TextLimits or its fields as keywords, not both")
+        self._policy = policy if policy is not None else TextLimits(**settings)
+
+    async def check_async(
+        self,
+        path: Path,
+        detected_format: str | None = None,
+        password: str | None = None,
+    ) -> CheckOutcome:
+        """``check``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.check, path, detected_format, password)
 
     def check(
         self,

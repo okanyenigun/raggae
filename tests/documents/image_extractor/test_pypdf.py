@@ -11,7 +11,7 @@ from raggae.documents.image_extractor import (
     ImageExtractResult,
     PypdfImageExtractor,
 )
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from tests.documents.image_extractor.conftest import INLINE, draw, make_layout
 
 
@@ -219,7 +219,7 @@ def test_unusable_sources(tmp_path):
 def test_layouts_are_refused_without_opening_the_file(tmp_path):
     layout = make_layout(("photo", 1, "image", (0, 0, 10, 10)))
     missing = tmp_path / "missing.pdf"
-    result = extract(missing, layout=layout)
+    result = extract(missing, layout=layout, region_ids=["photo"])
     assert result.outcome == "failed"
     assert [(f.code, f.region_id) for f in result.findings] == [
         ("selection_unsupported", "photo")

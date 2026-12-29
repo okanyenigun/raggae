@@ -1,14 +1,21 @@
 """Read worksheet cell blocks as rows, without evaluating formulas."""
 
+import asyncio
 from collections.abc import Sequence
 from pathlib import Path
 from .book import Book
 from .flow import read_workbook
-from .geometry import Box, Owned
-from .values import MISSING, CellValues, cell_text, require_cell_values
+from ...shared.xlsx_text import (
+    Box,
+    CellValues,
+    MISSING,
+    Owned,
+    cell_text,
+    require_cell_values,
+)
 from ..models import TextBlock, TextReadFinding, TextReadResult
 from ...layout_analysis.models import LayoutAnalysisResult, LayoutRegion
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact
 
 
 class XlsxTextReader:
@@ -32,6 +39,18 @@ class XlsxTextReader:
     @property
     def name(self) -> str:
         return "text_reader_xlsx"
+
+    async def read_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TextReadResult:
+        """``read``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.read, source, layout=layout, region_ids=region_ids
+        )
 
     def read(
         self,
@@ -79,6 +98,7 @@ class XlsxTextReader:
                 TextBlock(
                     text="\n".join(lines),
                     page_index=index,
+                    sheet_name=name,
                     region_id=None if region is None else region.id,
                 )
             ],

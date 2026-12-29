@@ -13,7 +13,8 @@ from typing import Any
 from ..models import ImageExtractFinding, ImageExtractResult, ImageFindingCode
 from ..utils import failure
 from ...layout_analysis.models import LayoutRegion, LayoutSurface, PdfPageLocation
-from ...normalization.artifacts import Artifact
+from ...shared.pdfium import PDFIUM
+from ...shared.artifacts import Artifact, password_message
 from ...shared.pdf_geometry import Box, displayed_size, inside, user_unit, visible_crop
 
 
@@ -54,35 +55,39 @@ def open_document(
             "PDFium image extraction requires: pip install 'raggae[image-pdf]'"
         ) from error
     password = source.password
-    try:
-        document = pdfium.PdfDocument(data, password=password)
-    except pdfium.PdfiumError:
-        # PDFium's error code can be left over from an earlier failure; it sets
-        # none for a valid PDF without pages. Ask pikepdf why the file did not open.
-        code, message = _refusal(pikepdf, data, password)
-        return failure(extractor, code, message)
-    try:
-        # PDFium ignores /UserUnit; read it from the same file with pikepdf,
-        # silencing its notice about a password an open PDF did not need.
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            with pikepdf.Pdf.open(BytesIO(data), password=password or "") as metadata:
-                units = [
-                    user_unit(page.obj.get("/UserUnit", 1)) for page in metadata.pages
-                ]
-        if len(units) != len(document):
-            raise ValueError("page count mismatch")
-    except (pikepdf.PdfError, ValueError, TypeError, KeyError):
-        document.close()
-        return failure(
-            extractor, ImageFindingCode.DECODE_FAILED, "PDF could not be opened."
-        )
-    if not len(document):
-        document.close()
-        return failure(
-            extractor, ImageFindingCode.NO_PAGES, "PDF contains no usable pages."
-        )
-    return document, units
+    with PDFIUM:
+        try:
+            document = pdfium.PdfDocument(data, password=password)
+        except pdfium.PdfiumError:
+            # PDFium's error code can be left over from an earlier failure; it sets
+            # none for a valid PDF without pages. Ask pikepdf why the file did not open.
+            code, message = _refusal(pikepdf, data, password)
+            return failure(extractor, code, message)
+        try:
+            # PDFium ignores /UserUnit; read it from the same file with pikepdf,
+            # silencing its notice about a password an open PDF did not need.
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                with pikepdf.Pdf.open(
+                    BytesIO(data), password=password or ""
+                ) as metadata:
+                    units = [
+                        user_unit(page.obj.get("/UserUnit", 1))
+                        for page in metadata.pages
+                    ]
+            if len(units) != len(document):
+                raise ValueError("page count mismatch")
+        except (pikepdf.PdfError, ValueError, TypeError, KeyError):
+            document.close()
+            return failure(
+                extractor, ImageFindingCode.DECODE_FAILED, "PDF could not be opened."
+            )
+        if not len(document):
+            document.close()
+            return failure(
+                extractor, ImageFindingCode.NO_PAGES, "PDF contains no usable pages."
+            )
+        return document, units
 
 
 def _refusal(
@@ -100,7 +105,7 @@ def _refusal(
             if password
             else ImageFindingCode.PASSWORD_REQUIRED
         )
-        return code, "PDF could not be opened with the supplied password."
+        return code, password_message(password)
     except (pikepdf.PdfError, ValueError, OSError):
         return ImageFindingCode.DECODE_FAILED, "PDF could not be opened."
     if pages == 0:

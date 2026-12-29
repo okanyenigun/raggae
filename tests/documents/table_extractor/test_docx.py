@@ -14,7 +14,7 @@ from PIL import Image
 from raggae.documents.layout_analysis import LayoutAnalysisResult, LayoutRegion
 from raggae.documents.layout_analysis.models import DocxElementLocation
 from raggae.documents.layout_analysis.region_discovery.docx import DocxLayoutAnalyzer
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.table_extractor import (
     DocxTableExtractor,
     HtmlTableExtractor,
@@ -334,7 +334,7 @@ def test_tables_inside_content_controls_are_found():
     assert table.cells[0].text == "inside"
 
 
-def test_tables_in_text_boxes_and_other_parts_are_reported():
+def test_tables_in_text_boxes_are_found_and_those_in_other_parts_reported():
     box = (
         f"<w:p {NS} {WPS}><w:r><w:drawing><wp:anchor><wp:docPr id='9' name='tb'/>"
         "<a:graphic><a:graphicData uri='x'><wps:wsp><wps:txbx><w:txbxContent>"
@@ -346,12 +346,9 @@ def test_tables_in_text_boxes_and_other_parts_are_reported():
     header = document.sections[0].header.add_table(rows=1, cols=1, width=Inches(2))
     header.cell(0, 0).text = "In the header"
     result = extract(document)
-    assert not result.tables
-    assert codes(result) == [
-        ("empty", None),
-        ("other_parts_unread", None),
-        ("text_boxes_unread", None),
-    ]
+    (table,) = result.tables
+    assert table.cells[0].text == "boxed"
+    assert codes(result) == [("other_parts_unread", None)]
 
 
 # Sources -----------------------------------------------------------------------------------

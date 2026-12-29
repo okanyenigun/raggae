@@ -20,7 +20,7 @@ from raggae.documents.layout_analysis.models import (
     ImageFrameLocation,
     PdfPageLocation,
 )
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.text_reader import (
     OcrService,
     OcrTextReader,
@@ -41,6 +41,9 @@ class Recorder:
 
     def __init__(self, texts=None, fail_on=None):
         self.sizes, self.texts, self.fail_on = [], list(texts or []), fail_on
+
+    async def recognize_async(self, image):
+        return self.recognize(image)
 
     def recognize(self, image):
         assert image.mode == "RGB"
@@ -289,6 +292,9 @@ def test_transparent_images_are_composited_on_white():
     seen = []
 
     class Inspect:
+        async def recognize_async(self, image):
+            return self.recognize(image)
+
         def recognize(self, image):
             seen.append(image.getpixel((0, 0)))
             return "x"

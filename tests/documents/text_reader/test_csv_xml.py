@@ -13,7 +13,7 @@ from raggae.documents.layout_analysis import (
     LayoutSurface,
     PdfPageLocation,
 )
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.text_reader import (
     CsvXmlTextReader,
     TextContentFormat,
@@ -321,7 +321,7 @@ def test_missing_and_nonregular_files_are_not_opened(tmp_path, monkeypatch):
     assert reader.read(tmp_path / "pipe").outcome == "failed"
 
 
-@pytest.mark.parametrize("selection", [None, ("first",), ["second", "first"]])
+@pytest.mark.parametrize("selection", [("first",), ["second", "first"]])
 def test_layout_rejection_precedes_io(tmp_path, monkeypatch, layout, selection):
     monkeypatch.setattr(
         type(tmp_path), "stat", lambda *a, **k: pytest.fail("must not stat")
@@ -333,7 +333,7 @@ def test_layout_rejection_precedes_io(tmp_path, monkeypatch, layout, selection):
         tmp_path / "does-not-exist", layout=layout, region_ids=selection
     )
     assert result.outcome == "failed" and not result.blocks
-    expected = ("first", "second") if selection is None else tuple(selection)
+    expected = tuple(selection)
     assert tuple(f.region_id for f in result.findings) == expected
     assert set(codes(result)) == {"selection_unsupported"}
     assert result.findings[0].message == (

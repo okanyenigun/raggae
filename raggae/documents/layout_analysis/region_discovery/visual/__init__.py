@@ -1,10 +1,17 @@
 """Backend-agnostic visual layout and interchangeable local services."""
 
-from .base import LayoutDetection, LayoutDetectionService
-from .services import DoclingLayoutService, PaddleLayoutService
+from .services import (
+    DoclingLayoutService,
+    LayoutDetection,
+    LayoutDetectionService,
+    PaddleLayoutService,
+)
 from .worker import VisualLayoutAnalyzer
 
 __all__ = [
-    "LayoutDetection", "LayoutDetectionService", "DoclingLayoutService",
-    "PaddleLayoutService", "VisualLayoutAnalyzer",
+    "LayoutDetection",
+    "LayoutDetectionService",
+    "DoclingLayoutService",
+    "PaddleLayoutService",
+    "VisualLayoutAnalyzer",
 ]

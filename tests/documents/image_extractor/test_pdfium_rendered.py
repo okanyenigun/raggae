@@ -18,7 +18,7 @@ from raggae.documents.layout_analysis import (
     LayoutRegion,
     LayoutSurface,
 )
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from tests.documents.image_extractor.conftest import INLINE, draw, make_layout
 
 RED = (200, 30, 30)  # the "rgb" test picture

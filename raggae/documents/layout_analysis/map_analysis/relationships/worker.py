@@ -1,8 +1,9 @@
-"""Conservative map-only links using geometry and explicit native locators."""
+"""Conservative map-only links using geometry, reading sequence and explicit native locators."""
 
-from dataclasses import dataclass
-from typing import Literal
-from .models import RegionRelationship, RegionRelationshipResult
+import asyncio
+from collections.abc import Iterable
+from typing import Any
+from .models import CaptionOption, RegionRelationship, RegionRelationshipResult
 from .policy import RegionRelationshipPolicy
 from ...models import (
     DocxElementLocation,
@@ -10,26 +11,41 @@ from ...models import (
     LayoutAnalysisResult,
     LayoutFinding,
     LayoutRegion,
+    MarkdownLinesLocation,
     PptxShapeLocation,
     XlsxRangeLocation,
 )
 from ...utils import cell_bounds
 
 
-@dataclass(frozen=True, slots=True)
-class _CaptionOption:
-    caption_id: str
-    target_id: str
-    gap: float
-    priority: int
-    basis: Literal["proximity", "shared_parent"]
-
-
 class RuleBasedRegionRelationshipDetector:
-    """Return evidence-labelled suggestions, not semantic matches or merged text."""
+    """Return evidence-labelled suggestions, not semantic matches or merged text.
 
-    def __init__(self, policy: RegionRelationshipPolicy | None = None) -> None:
-        self._policy = policy if policy is not None else RegionRelationshipPolicy()
+    On pages and slides, a caption is linked to the nearest table or picture above
+    or below it. A Word, HTML or Markdown document has no positions, so there a
+    ``caption`` region is linked to the table or picture right before or after it.
+    One between two of them belongs to the one that has no other caption; when
+    that does not decide it, nothing is linked and a finding says so. A plain text that
+    could belong to two of them does not stop a ``caption`` region from being linked. A
+    text outside a table is never the caption of a picture in one of its cells, and a text
+    inside a picture, such as a chart's words, is never the caption of another one.
+
+    Configure it with a ``RegionRelationshipPolicy``, or with the policy's fields as keywords
+    (``RuleBasedRegionRelationshipDetector(maximum_caption_gap_ratio=0.06)``), not both.
+    """
+
+    _AMBIGUOUS = "Several caption/target neighbours are similarly plausible; affected links were not selected."
+
+    def __init__(
+        self, policy: RegionRelationshipPolicy | None = None, **settings: Any
+    ) -> None:
+        if policy is not None and settings:
+            raise TypeError(
+                "pass a RegionRelationshipPolicy or its fields as keywords, not both"
+            )
+        self._policy = (
+            policy if policy is not None else RegionRelationshipPolicy(**settings)
+        )
 
     @property
     def policy(self) -> RegionRelationshipPolicy:
@@ -38,6 +54,12 @@ class RuleBasedRegionRelationshipDetector:
     @property
     def name(self) -> str:
         return "layout_analysis_rule_based_region_relationships"
+
+    async def detect_async(
+        self, layout: LayoutAnalysisResult
+    ) -> RegionRelationshipResult:
+        """``detect``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.detect, layout)
 
     def detect(self, layout: LayoutAnalysisResult) -> RegionRelationshipResult:
         if not isinstance(layout, LayoutAnalysisResult):
@@ -100,6 +122,7 @@ class RuleBasedRegionRelationshipDetector:
                     (
                         DocxElementLocation,
                         HtmlElementLocation,
+                        MarkdownLinesLocation,
                         PptxShapeLocation,
                         XlsxRangeLocation,
                     ),
@@ -113,7 +136,11 @@ class RuleBasedRegionRelationshipDetector:
                         "Some regions lack enough geometry for spatial relationships; available native containment can still be returned.",
                         surface.id_,
                     )
-            options: list[_CaptionOption] = []
+            options: list[CaptionOption] = []
+            tables = {region.id for region in regions if region.kind == "table"}
+            pictures = {region.id for region in regions if region.kind == "image"}
+            holders: dict[str, set[str]] = {}  # The tables that a region is in.
+            around: dict[str, set[str]] = {}  # The pictures that a region is in.
             incomplete = False
             for index, first in enumerate(regions):
                 for second in regions[index + 1 :]:
@@ -122,6 +149,14 @@ class RuleBasedRegionRelationshipDetector:
                         break
                     comparisons += 1
                     link = self._containment(first, second)
+                    if link is not None and link.source_region_id in tables:
+                        holders.setdefault(link.target_region_id, set()).add(
+                            link.source_region_id
+                        )
+                    if link is not None and link.source_region_id in pictures:
+                        around.setdefault(link.target_region_id, set()).add(
+                            link.source_region_id
+                        )
                     if link is not None and not add(link):
                         incomplete = True
                         break
@@ -133,7 +168,7 @@ class RuleBasedRegionRelationshipDetector:
                             continue
                         if self._shared_html_parent(caption, target):
                             options.append(
-                                _CaptionOption(
+                                CaptionOption(
                                     caption.id, target.id, 0, 0, "shared_parent"
                                 )
                             )
@@ -148,16 +183,38 @@ class RuleBasedRegionRelationshipDetector:
                             )
                             if gap is not None:
                                 options.append(
-                                    _CaptionOption(
+                                    CaptionOption(
                                         caption.id,
                                         target.id,
                                         gap,
                                         1 if caption.kind == "caption" else 2,
-                                        "proximity",
+                                        "marked_caption"
+                                        if caption.kind == "caption"
+                                        else "proximity",
                                     )
                                 )
                 if incomplete:
                     break
+            options = [
+                option
+                for option in options
+                if holders.get(option.target_id, set())
+                <= holders.get(option.caption_id, set())
+                and around.get(option.caption_id, set())
+                <= around.get(option.target_id, set())
+            ]
+            if surface.kind == "flow":
+                claimed = {
+                    identifier
+                    for option in options
+                    for identifier in (option.caption_id, option.target_id)
+                }
+                neighbours, unclear = self._neighbours(by_surface[surface.id_], claimed)
+                if unclear:
+                    unresolved.update(unclear)
+                    finding("ambiguous_caption", self._AMBIGUOUS, surface.id_)
+                if not all([add(link) for link in neighbours]):
+                    incomplete = True
             if (
                 incomplete
                 or len(by_surface[surface.id_]) > self._policy.max_regions_per_surface
@@ -168,18 +225,14 @@ class RuleBasedRegionRelationshipDetector:
                 if comparisons >= self._policy.max_comparisons:
                     finding(
                         "comparison_limit",
-                        "Caption selection on this surface was skipped: pair-comparison limit reached.",
+                        "Captions were not compared by distance on this surface: pair-comparison limit reached.",
                         surface.id_,
                     )
                 continue
             caption_links, ambiguous = self._caption_links(options)
             if ambiguous:
                 unresolved.update(ambiguous)
-                finding(
-                    "ambiguous_caption",
-                    "Several caption/target neighbours are similarly plausible; affected links were not selected.",
-                    surface.id_,
-                )
+                finding("ambiguous_caption", self._AMBIGUOUS, surface.id_)
             for link in caption_links:
                 if not add(link):
                     unresolved.update(region.id for region in regions)
@@ -191,19 +244,69 @@ class RuleBasedRegionRelationshipDetector:
             findings=tuple(findings),
         )
 
-    def _caption_links(
-        self, options: list[_CaptionOption]
+    def _neighbours(
+        self, regions: Iterable[LayoutRegion], claimed: set[str]
     ) -> tuple[list[RegionRelationship], set[str]]:
-        by_caption: dict[str, list[_CaptionOption]] = {}
-        by_target: dict[str, list[_CaptionOption]] = {}
+        """Links between captions and the tables and pictures next to them, where there are no positions.
+
+        ``claimed`` regions have been matched already. Also returns the regions of
+        captions that could belong to either neighbour.
+        """
+        links: list[RegionRelationship] = []
+        unclear: set[str] = set()
+        row: list[LayoutRegion] = []  # Captions and targets, by turns.
+
+        def close() -> None:
+            # As many captions as targets: each caption's own is on the same side.
+            if len(row) % 2 == 0:
+                for pair in zip(row[::2], row[1::2]):
+                    caption, target = sorted(pair, key=lambda r: r.kind != "caption")
+                    links.append(
+                        RegionRelationship(
+                            kind="caption_candidate",
+                            source_region_id=caption.id,
+                            target_region_id=target.id,
+                            basis="marked_caption",
+                        )
+                    )
+            elif len(row) > 1:
+                unclear.update(region.id for region in row)
+            row.clear()
+
+        table: LayoutRegion | None = None
+        for region in sorted(regions, key=lambda region: region.native_order or 0):
+            if table is not None:
+                inside = self._containment(table, region)
+                if inside is not None and inside.source_region_id == table.id:
+                    continue  # A picture in a cell is not next to what follows the table.
+            if region.kind == "table":
+                table = region
+            if region.kind not in ("caption", "image", "table") or region.id in claimed:
+                close()
+                continue
+            if row and (row[-1].kind == "caption") == (region.kind == "caption"):
+                close()
+            row.append(region)
+        close()
+        return links, unclear
+
+    def _caption_links(
+        self, options: list[CaptionOption]
+    ) -> tuple[list[RegionRelationship], set[str]]:
+        by_caption: dict[str, list[CaptionOption]] = {}
+        by_target: dict[str, list[CaptionOption]] = {}
         for option in options:
             by_caption.setdefault(option.caption_id, []).append(option)
             by_target.setdefault(option.target_id, []).append(option)
         ambiguous: set[str] = set()
+        best_for = {
+            target: min(option.priority for option in candidates)
+            for target, candidates in by_target.items()
+        }
 
         def choose(
-            groups: dict[str, list[_CaptionOption]],
-        ) -> dict[str, _CaptionOption]:
+            groups: dict[str, list[CaptionOption]],
+        ) -> dict[str, CaptionOption]:
             selected = {}
             for identifier, candidates in groups.items():
                 best = min(candidates, key=lambda item: (item.priority, item.gap))
@@ -214,10 +317,12 @@ class RuleBasedRegionRelationshipDetector:
                     and item.gap - best.gap <= self._policy.ambiguity_gap_ratio
                 ]
                 if len(close) > 1:
+                    ambiguous.update(item.caption_id for item in close)
+                    # A target with a better kind of caption stays clear.
                     ambiguous.update(
-                        value
+                        item.target_id
                         for item in close
-                        for value in (item.caption_id, item.target_id)
+                        if item.priority == best_for[item.target_id]
                     )
                 else:
                     selected[identifier] = best
@@ -299,6 +404,20 @@ class RuleBasedRegionRelationshipDetector:
                         target_region_id=inner.id,
                         basis="cell_range_containment",
                     )
+            if (
+                isinstance(a, MarkdownLinesLocation)
+                and isinstance(b, MarkdownLinesLocation)
+                and a != b
+                and a.image_index is None
+                and a.first_line <= b.first_line
+                and b.last_line <= a.last_line
+            ):
+                return RegionRelationship(
+                    kind="contains",
+                    source_region_id=outer.id,
+                    target_region_id=inner.id,
+                    basis="line_containment",
+                )
         for outer, inner in ((first, second), (second, first)):
             a_box, b_box = outer.bbox, inner.bbox
             if (

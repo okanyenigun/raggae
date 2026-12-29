@@ -1,5 +1,6 @@
 """Recover stored PDF pictures page by page with pikepdf; whole pages only."""
 
+import asyncio
 import warnings
 from collections.abc import Sequence
 from io import BytesIO
@@ -14,6 +15,7 @@ from ..models import (
     ImageFindingCode,
 )
 from ..utils import (
+    extracts_whole_documents,
     failure,
     finding,
     image_file,
@@ -22,7 +24,7 @@ from ..utils import (
     too_many_pixels,
 )
 from ...layout_analysis.models import LayoutAnalysisResult
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact, password_message
 
 
 class PikepdfImageExtractor:
@@ -55,6 +57,19 @@ class PikepdfImageExtractor:
     def name(self) -> str:
         return "image_extractor_pikepdf"
 
+    async def extract_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> ImageExtractResult:
+        """``extract``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.extract, source, layout=layout, region_ids=region_ids
+        )
+
+    @extracts_whole_documents
     def extract(
         self,
         source: Path | str | bytes | Artifact,
@@ -132,9 +147,7 @@ class PikepdfImageExtractor:
                 if password
                 else ImageFindingCode.PASSWORD_REQUIRED
             )
-            return self._failure(
-                code, "PDF could not be opened with the supplied password."
-            )
+            return self._failure(code, password_message(password))
         except errors:
             return self._failure(
                 ImageFindingCode.DECODE_FAILED, "PDF could not be opened."

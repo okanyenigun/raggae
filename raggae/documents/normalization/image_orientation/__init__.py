@@ -10,7 +10,10 @@ from .models import (
 from .pillow import PillowImageOrientationNormalizer
 
 __all__ = [
-    "ImageOrientationFinding", "ImageOrientationIssue",
-    "ImageOrientationOperation", "ImageOrientationOutcome", "ImageOrientationReport",
+    "ImageOrientationFinding",
+    "ImageOrientationIssue",
+    "ImageOrientationOperation",
+    "ImageOrientationOutcome",
+    "ImageOrientationReport",
     "PillowImageOrientationNormalizer",
 ]

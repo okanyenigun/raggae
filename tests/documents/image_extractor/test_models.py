@@ -57,12 +57,13 @@ def test_defaults_and_field_sets_carry_no_location_or_geometry():
         "width",
         "height",
         "page_index",
+        "sheet_name",
         "region_id",
         "method",
         "alt_text",
     }
     picture = result.images[0]
-    assert picture.page_index == 0
+    assert picture.page_index == 0 and picture.sheet_name is None
     assert picture.region_id is None and picture.alt_text is None
     assert finding().page_index is None and finding().region_id is None
 

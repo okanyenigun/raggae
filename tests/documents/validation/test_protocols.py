@@ -1,3 +1,5 @@
+import asyncio
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -23,6 +25,14 @@ PROTOCOLS = [(FilenameValidator, "filename"), (IdentityProbe, "identity"),
              (ContentTypeDetector, "content_type"), (EncryptionValidator, "format"),
              (ResourceValidator, "format"), (ActiveContentProbe, "format"),
              (CapabilityProbe, "format")]
+# Workers whose check touches no file: check_async calls it directly, without a worker thread.
+DIRECT_WORKERS = (StrictFilenameValidator,)
+
+
+async def async_outcome(*args, **kwargs):
+    return CheckOutcome()
+
+
 WORKERS = [(StrictFilenameValidator, FilenameValidator, "filename"),
            (FileIdentityProbe, IdentityProbe, "identity"),
            (SignatureContentTypeDetector, ContentTypeDetector, "content_type"),
@@ -88,7 +98,7 @@ def test_custom_structural_double_is_accepted_and_called(missing_path, protocol,
         calls.append(kwargs)
         return outcome
 
-    worker = SimpleNamespace(name="custom_worker", check=check, handles=frozenset({"pdf"}))
+    worker = SimpleNamespace(name="custom_worker", check=check, check_async=async_outcome, handles=frozenset({"pdf"}))
     assert isinstance(worker, protocol)
     arguments = call_arguments(shape, missing_path)
     assert worker.check(**arguments) is outcome
@@ -96,19 +106,22 @@ def test_custom_structural_double_is_accepted_and_called(missing_path, protocol,
 
 
 MISSING_MEMBERS = [(protocol, member) for protocol, shape in PROTOCOLS
-                   for member in (["name", "handles", "check"] if shape == "format" else ["name", "check"])]
+                   for member in (["name", "handles", "check", "check_async"] if shape == "format"
+                                  else ["name", "check", "check_async"])]
 
 
 @pytest.mark.parametrize("protocol,missing_member", MISSING_MEMBERS)
 def test_missing_required_member_rejects_structural_conformance(protocol, missing_member):
-    members = {"name": "custom", "handles": frozenset({"pdf"}), "check": lambda *a, **kw: CheckOutcome()}
+    members = {"name": "custom", "handles": frozenset({"pdf"}), "check": lambda *a, **kw: CheckOutcome(),
+               "check_async": async_outcome}
     del members[missing_member]
     assert not isinstance(SimpleNamespace(**members), protocol)
 
 
 @pytest.mark.parametrize("protocol,shape", PROTOCOLS)
 def test_runtime_conformance_does_not_guarantee_signature(missing_path, protocol, shape):
-    worker = SimpleNamespace(name="wrong_signature", handles=frozenset({"pdf"}), check=lambda: CheckOutcome())
+    worker = SimpleNamespace(name="wrong_signature", handles=frozenset({"pdf"}), check=lambda: CheckOutcome(),
+                             check_async=async_outcome)
     assert isinstance(worker, protocol)
     with pytest.raises(TypeError):
         worker.check(**call_arguments(shape, missing_path))
@@ -116,12 +129,37 @@ def test_runtime_conformance_does_not_guarantee_signature(missing_path, protocol
 
 @pytest.mark.parametrize("protocol,shape", PROTOCOLS)
 def test_runtime_conformance_does_not_guarantee_return_type(missing_path, protocol, shape):
-    worker = SimpleNamespace(name="wrong_return", handles=frozenset({"pdf"}), check=lambda **kwargs: "not-an-outcome")
+    worker = SimpleNamespace(name="wrong_return", handles=frozenset({"pdf"}), check=lambda **kwargs: "not-an-outcome",
+                             check_async=async_outcome)
     assert isinstance(worker, protocol)
     assert not isinstance(worker.check(**call_arguments(shape, missing_path)), CheckOutcome)
 
 
 @pytest.mark.parametrize("protocol", [EncryptionValidator, ResourceValidator, ActiveContentProbe, CapabilityProbe])
 def test_format_protocols_are_structural_not_exclusive_categories(protocol):
-    worker = SimpleNamespace(name="custom_format", handles=frozenset({"pdf"}), check=lambda *a, **kw: CheckOutcome())
+    worker = SimpleNamespace(name="custom_format", handles=frozenset({"pdf"}), check=lambda *a, **kw: CheckOutcome(),
+                             check_async=async_outcome)
     assert isinstance(worker, protocol)
+
+
+@pytest.mark.parametrize("factory,protocol,shape", WORKERS)
+def test_check_async_gives_the_same_outcome_as_check(file_factory, factory, protocol, shape):
+    arguments = call_arguments(shape, file_factory("document.txt"))
+    worker = factory()
+    assert asyncio.run(worker.check_async(**arguments)) == worker.check(**arguments)
+
+
+@pytest.mark.parametrize("factory,protocol,shape", [worker for worker in WORKERS if worker[0] not in DIRECT_WORKERS])
+def test_check_async_runs_check_off_the_event_loop_thread(file_factory, monkeypatch, factory, protocol, shape):
+    arguments = call_arguments(shape, file_factory("document.txt"))
+    worker = factory()
+    threads = []
+    original = worker.check
+    monkeypatch.setattr(worker, "check", lambda *args: threads.append(threading.get_ident()) or original(*args))
+
+    async def main():
+        await worker.check_async(**arguments)
+        return threading.get_ident()
+
+    loop_thread = asyncio.run(main())
+    assert len(threads) == 1 and threads[0] != loop_thread

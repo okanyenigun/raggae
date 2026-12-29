@@ -1,5 +1,6 @@
 """Tables Docling's TableFormer model recognizes in a PDF, offline, from local models."""
 
+import asyncio
 from collections.abc import Sequence
 from io import BytesIO
 from pathlib import Path
@@ -11,10 +12,18 @@ from ..models import (
     TableExtractResult,
     TableFindingCode,
 )
-from ..utils import failure, finding, finish, place_spans, prepare_source, read_source
+from ..utils import (
+    extracts_whole_documents,
+    failure,
+    finding,
+    finish,
+    place_spans,
+    prepare_source,
+    read_source,
+)
 from ...shared.docling_pdf import decrypted, pdf_converter
 from ...layout_analysis.models import LayoutAnalysisResult
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact
 
 
 class DoclingTableExtractor:
@@ -61,6 +70,19 @@ class DoclingTableExtractor:
     def name(self) -> str:
         return "table_extractor_docling"
 
+    async def extract_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TableExtractResult:
+        """``extract``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.extract, source, layout=layout, region_ids=region_ids
+        )
+
+    @extracts_whole_documents
     def extract(
         self,
         source: Path | str | bytes | Artifact,

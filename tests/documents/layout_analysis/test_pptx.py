@@ -17,9 +17,9 @@ from pptx.enum.shapes import MSO_SHAPE_TYPE
 
 from raggae.documents.layout_analysis import (
     GeometricReadingOrderResolver, LayoutAnalysisResult,
-    LayoutAnalyzer, PptxLayoutAnalyzer,
+    RegionAnalyzer, PptxLayoutAnalyzer,
 )
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 
 
 def encode(presentation):
@@ -73,7 +73,7 @@ def test_public_inputs_share_map_without_changing_source(tmp_path, source_kind, 
     assert "Shipment summary" not in result.model_dump_json()
     assert LayoutAnalysisResult.model_validate_json(result.model_dump_json()) == result
     assert path.read_bytes() == data
-    assert isinstance(worker, LayoutAnalyzer)
+    assert isinstance(worker, RegionAnalyzer)
 
 
 def test_shape_paths_resolve_to_original_shapes():
@@ -209,7 +209,8 @@ def test_limits_and_speaker_notes():
     assert len(PptxLayoutAnalyzer(policy=PptxLayoutPolicy(max_slides=1)).analyze(source=data).surfaces) == 1
     result = PptxLayoutAnalyzer(policy=PptxLayoutPolicy(max_shapes_per_slide=1)).analyze(source=data)
     assert result.outcome == "partial"
-    assert {finding.code for finding in result.findings} >= {"layout.pptx.shape_limit", "layout.pptx.notes_unanalyzed"}
+    # The text reader reads the notes, or reports them; they are not on the slide.
+    assert {finding.code for finding in result.findings} == {"layout.pptx.shape_limit"}
 
 
 @pytest.mark.parametrize("data", [b"", b"not a presentation", b"PK malformed"])

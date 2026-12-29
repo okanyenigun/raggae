@@ -1,5 +1,6 @@
 """Pipe tables in a Markdown document, with markdown-it-py."""
 
+import asyncio
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -11,16 +12,38 @@ from ..models import (
     TableExtractResult,
     TableFindingCode,
 )
-from ..utils import failure, finding, finish, prepare_source, read_source
-from ...layout_analysis.models import LayoutAnalysisResult
-from ...shared.markdown_text import inline_text, parser
-from ...normalization.artifacts import Artifact
+from ..utils import (
+    failure,
+    finding,
+    finish,
+    nothing_selected,
+    picture_regions,
+    read_source,
+    select_table_regions,
+)
+from ...layout_analysis.models import (
+    LayoutAnalysisResult,
+    LayoutRegion,
+    MarkdownLinesLocation,
+)
+from ...shared.markdown_text import (
+    HTML_TABLE,
+    Place,
+    inline_text,
+    inside,
+    locate,
+    owned,
+    parser,
+    picture_parser,
+    pictures_in_tables,
+    source_lines,
+)
+from ...shared.artifacts import Artifact
+from ...shared.sources import as_artifact
 from ...normalization.models import TextEncoding
 
 # One blockquote marker at the start of a line, as CommonMark reads it.
 _QUOTE = re.compile(r"^ {0,3}> ?")
-# A table written as raw HTML inside the Markdown.
-_HTML_TABLE = re.compile(r"<\s*table\b", re.IGNORECASE)
 
 
 class MarkdownTableExtractor:
@@ -42,8 +65,14 @@ class MarkdownTableExtractor:
     table with no text is not returned (``empty_table``).
 
     The source is decoded with ``encoding`` (UTF-8 by default), never guessed.
-    Markdown has no layout regions, so any layout is refused before the source
-    is opened.
+
+    With a layout: the tables in each requested region, located as
+    ``MarkdownLayoutAnalyzer`` locates them, by source lines. Without
+    ``region_ids`` only table regions are used; explicit ``region_ids`` of any
+    kind give the tables inside them, except a picture's, which are refused
+    (``selection_unsupported``). The innermost selected region owns a table;
+    regions with the same lines are both refused (``selection_overlap``); one
+    without a table gets ``empty``.
     """
 
     _INFORMATIONAL = frozenset({TableFindingCode.EMPTY, TableFindingCode.EMPTY_TABLE})
@@ -61,6 +90,18 @@ class MarkdownTableExtractor:
     def name(self) -> str:
         return "table_extractor_markdown"
 
+    async def extract_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TableExtractResult:
+        """``extract``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.extract, source, layout=layout, region_ids=region_ids
+        )
+
     def extract(
         self,
         source: Path | str | bytes | Artifact,
@@ -68,17 +109,11 @@ class MarkdownTableExtractor:
         layout: LayoutAnalysisResult | None = None,
         region_ids: Sequence[str] | None = None,
     ) -> TableExtractResult:
-        prepared = prepare_source(
-            source,
-            extractor=self.name,
-            layout=layout,
-            region_ids=region_ids,
-            unsupported_message="Markdown has no layout regions; this extractor reads "
-            "whole documents.",
-        )
-        if isinstance(prepared, TableExtractResult):
-            return prepared
-        data = read_source(prepared, self.name, allow_empty=True)
+        artifact = as_artifact(source)
+        selected = select_table_regions(layout, region_ids)
+        if selected == ():
+            return nothing_selected(self.name, explicit=region_ids is not None)
+        data = read_source(artifact, self.name, allow_empty=True)
         if isinstance(data, TableExtractResult):
             return data
         try:
@@ -104,12 +139,86 @@ class MarkdownTableExtractor:
                 TableFindingCode.PARSE_FAILED,
                 "Markdown could not be parsed.",
             )
-        # markdown-it numbers lines after turning every line ending into "\n".
-        lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        lines = [line.rstrip("\r\n") for line in source_lines(text)]
+        written, html = self._written(tokens)
+        if selected is not None:
+            images: dict[tuple[int, int], tuple[str, ...]] = {}
+            if drawn := picture_regions(layout):
+                # As the layout read them: this parser takes every picture's target.
+                cells = pictures_in_tables(picture_parser().parse(text))
+                for region in drawn:
+                    at = region.location
+                    if isinstance(at, MarkdownLinesLocation) and (
+                        cell := cells.get((at.first_line, at.last_line, at.image_index))
+                    ):
+                        images[cell] = (*images.get(cell, ()), region.id)
+            return self._regions(written, html, lines, escapedSplit, selected, images)
+
         tables: list[ExtractedTable] = []
         findings: list[TableExtractFinding] = []
-        notes: set[TableFindingCode] = set()
-        found = False
+        notes = {TableFindingCode.HTML_OMITTED} if html else set()
+        for _, table, quotes in written:
+            self._read(
+                table, quotes, None, lines, escapedSplit, {}, tables, findings, notes
+            )
+        findings.extend(self._note(code, None) for code in sorted(notes))
+        if not written and not notes:
+            findings.append(
+                finding(TableFindingCode.EMPTY, "No tables in the document.", 0)
+            )
+        return finish(self.name, tables, findings, 1, self._INFORMATIONAL)
+
+    def _regions(
+        self,
+        written: list[tuple[Place, list[Any], int]],
+        html: list[Place],
+        lines: list[str],
+        split: Any,
+        selected: tuple[LayoutRegion, ...],
+        images: dict[tuple[int, int], tuple[str, ...]],
+    ) -> TableExtractResult:
+        usable, problems = locate(selected, len(lines))
+        places = [place for _, place in usable]
+        tables: list[ExtractedTable] = []
+        findings = [
+            finding(TableFindingCode(code), message, 0, region.id)
+            for region, code, message in problems
+        ]
+        parts = owned(places, [place for place, _, _ in written])
+        html_parts = owned(places, html)
+        for (region, place), positions, raw in zip(
+            usable, parts, html_parts, strict=True
+        ):
+            notes = {TableFindingCode.HTML_OMITTED} if raw else set()
+            for position in positions:
+                _, table, quotes = written[position]
+                self._read(
+                    table,
+                    quotes,
+                    region.id,
+                    lines,
+                    split,
+                    images,
+                    tables,
+                    findings,
+                    notes,
+                )
+            findings.extend(self._note(code, region.id) for code in sorted(notes))
+            if not notes and not any(inside(at, place) for at, _, _ in written):
+                findings.append(
+                    finding(
+                        TableFindingCode.EMPTY, "No table in this region.", 0, region.id
+                    )
+                )
+        return finish(self.name, tables, findings, len(usable), self._INFORMATIONAL)
+
+    @staticmethod
+    def _written(
+        tokens: list[Any],
+    ) -> tuple[list[tuple[Place, list[Any], int]], list[Place]]:
+        """Each pipe table's lines, tokens and quote depth, and the lines of raw HTML tables."""
+        written: list[tuple[Place, list[Any], int]] = []
+        html: list[Place] = []
         quotes = 0
         position = 0
         while position < len(tokens):
@@ -118,26 +227,46 @@ class MarkdownTableExtractor:
                 quotes += 1
             elif token.type == "blockquote_close":
                 quotes -= 1
-            elif token.type == "html_block" and _HTML_TABLE.search(token.content):
-                notes.add(TableFindingCode.HTML_OMITTED)
+            elif token.type == "html_block" and HTML_TABLE.search(token.content):
+                html.append((token.map[0] + 1, token.map[1], None))
             elif token.type == "table_open":
-                found = True
                 end = MarkdownTableExtractor._close(tokens, position)
-                table = MarkdownTableExtractor._grid(
-                    tokens[position:end], lines, quotes, escapedSplit, notes
-                )
-                if table is None:
-                    findings.append(
-                        finding(
-                            TableFindingCode.EMPTY_TABLE,
-                            "A table with no text in any cell was not returned.",
-                            0,
-                        )
-                    )
-                else:
-                    tables.append(table)
+                place = (token.map[0] + 1, token.map[1], None)
+                written.append((place, tokens[position:end], quotes))
                 position = end
             position += 1
+        return written, html
+
+    @staticmethod
+    def _read(
+        tokens: list[Any],
+        quotes: int,
+        region_id: str | None,
+        lines: list[str],
+        split: Any,
+        images: dict[tuple[int, int], tuple[str, ...]],
+        tables: list[ExtractedTable],
+        findings: list[TableExtractFinding],
+        notes: set[TableFindingCode],
+    ) -> None:
+        """Add one table to ``tables``, or a finding when it has no text."""
+        table = MarkdownTableExtractor._grid(
+            tokens, lines, quotes, region_id, split, images, notes
+        )
+        if table is not None:
+            tables.append(table)
+            return
+        findings.append(
+            finding(
+                TableFindingCode.EMPTY_TABLE,
+                "A table with no text in any cell was not returned.",
+                0,
+                region_id,
+            )
+        )
+
+    @staticmethod
+    def _note(code: TableFindingCode, region_id: str | None) -> TableExtractFinding:
         messages = {
             TableFindingCode.HTML_OMITTED: (
                 "Table cells holding raw HTML, and tables written as raw HTML, were "
@@ -148,12 +277,7 @@ class MarkdownTableExtractor:
                 "dropped, as GFM drops them."
             ),
         }
-        findings.extend(finding(code, messages[code], 0) for code in sorted(notes))
-        if not found and not notes:
-            findings.append(
-                finding(TableFindingCode.EMPTY, "No tables in the document.", 0)
-            )
-        return finish(self.name, tables, findings, 1, self._INFORMATIONAL)
+        return finding(code, messages[code], 0, region_id)
 
     @staticmethod
     def _close(tokens: list[Any], start: int) -> int:
@@ -173,10 +297,12 @@ class MarkdownTableExtractor:
         tokens: list[Any],
         lines: list[str],
         quotes: int,
+        region_id: str | None,
         split: Any,
+        images: dict[tuple[int, int], tuple[str, ...]],
         notes: set[TableFindingCode],
     ) -> ExtractedTable | None:
-        """The table's cells; None when no cell has text."""
+        """The table's cells; None when no cell has text. ``images`` are by line and column."""
         rows: list[tuple[list[str], int | None]] = []
         current: list[str] | None = None
         line: int | None = None
@@ -204,7 +330,15 @@ class MarkdownTableExtractor:
                     notes.add(TableFindingCode.FIELDS_DROPPED)
             for column, text in enumerate(texts[: min(written, columns)]):
                 cells.append(
-                    TableCell(row=number, column=column, text=text, header=number == 0)
+                    TableCell(
+                        row=number,
+                        column=column,
+                        text=text,
+                        header=number == 0,
+                        image_region_ids=images.get((line, column), ())
+                        if line is not None
+                        else (),
+                    )
                 )
         if not any(cell.text.strip() for cell in cells):
             return None
@@ -213,6 +347,7 @@ class MarkdownTableExtractor:
             row_count=len(rows),
             column_count=columns,
             page_index=0,
+            region_id=region_id,
             method="declared",
         )
 

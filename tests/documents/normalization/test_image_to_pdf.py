@@ -3,17 +3,17 @@
 from io import BytesIO
 
 import pytest
+
+from tests.documents.normalization.helpers import source_bytes
 from PIL import Image, TiffImagePlugin
 from pydantic import ValidationError
 from pypdf import PdfReader
 
 from raggae.documents.normalization import (
-    Artifact,
     NormalizationWorker,
     ImageToPdfFinding,
     ImageToPdfIssue,
     ImageToPdfReport,
-    NormalizationRequest,
     NormalizationResult,
     PillowImageToPdfConverter,
 )
@@ -27,7 +27,7 @@ def encoded(image_format="PNG", mode="RGB", *, dpi=(150, 150)):
 
 
 @pytest.mark.parametrize("image_format", ["JPEG", "PNG", "TIFF"])
-@pytest.mark.parametrize("source_kind", ["bytes", "path", "artifact"])
+@pytest.mark.parametrize("source_kind", ["bytes", "path"])
 @pytest.mark.parametrize("disk", [False, True])
 def test_one_image_one_page(image_format, source_kind, disk, tmp_path):
     original = encoded(image_format)
@@ -35,20 +35,18 @@ def test_one_image_one_page(image_format, source_kind, disk, tmp_path):
     if source_kind == "path":
         source = tmp_path / "not-an-image.pdf"
         source.write_bytes(original)
-    elif source_kind == "artifact":
-        source = Artifact(data=original)
     destination = tmp_path / "result.pdf" if disk else None
-    request = NormalizationRequest(source=source, output_path=destination)
-    result = PillowImageToPdfConverter().normalize(request)
+    request = dict(source=source, output_path=destination)
+    result = PillowImageToPdfConverter().normalize(**request)
     assert type(result) is NormalizationResult
     assert result.outcome == "changed"
     assert result.report.image_format == image_format
     assert result.report.dimensions == (72, 36)
     assert not result.report.transparency_flattened
     assert result.report.issues == ()
-    assert request.source.read_bytes() == original
-    assert result.artifact.path == destination
-    pdf = result.artifact.read_bytes()
+    assert source_bytes(request["source"]) == original
+    assert result.path == destination
+    pdf = result.read_bytes()
     assert pdf.startswith(b"%PDF-")
     reader = PdfReader(BytesIO(pdf), strict=True)
     assert len(reader.pages) == 1
@@ -65,8 +63,7 @@ def test_one_image_one_page(image_format, source_kind, disk, tmp_path):
 
 @pytest.mark.parametrize("image_format", ["JPEG", "PNG"])
 def test_missing_dpi_uses_150(image_format):
-    result = PillowImageToPdfConverter().normalize(
-        NormalizationRequest(source=encoded(image_format, dpi=None), output_path=None)
+    result = PillowImageToPdfConverter().normalize(source=encoded(image_format, dpi=None), output_path=None
     )
     assert result.report.resolution_dpi == 150
 
@@ -76,9 +73,9 @@ def test_unequal_dpi_keeps_pixel_proportions(image_format):
     source = encoded(image_format, dpi=(300, 72))
     with Image.open(BytesIO(source)) as image:
         expected_dpi = image.info["dpi"][0]
-    result = PillowImageToPdfConverter().normalize(NormalizationRequest(source=source, output_path=None))
+    result = PillowImageToPdfConverter().normalize(source=source, output_path=None)
     assert result.report.resolution_dpi == pytest.approx(expected_dpi)
-    page = PdfReader(BytesIO(result.artifact.read_bytes())).pages[0]
+    page = PdfReader(BytesIO(result.read_bytes())).pages[0]
     assert float(page.mediabox.width) / float(page.mediabox.height) == pytest.approx(2)
     assert float(page.mediabox.width) == pytest.approx(72 * 72 / expected_dpi)
 
@@ -103,11 +100,10 @@ def test_valid_uniform_resolution(dpi):
     ("CMYK", "JPEG"), ("CMYK", "TIFF"), ("RGBA", "PNG"), ("LA", "PNG"),
 ])
 def test_modes_converted_to_rgb(mode, image_format):
-    result = PillowImageToPdfConverter().normalize(
-        NormalizationRequest(source=encoded(image_format, mode), output_path=None)
+    result = PillowImageToPdfConverter().normalize(source=encoded(image_format, mode), output_path=None
     )
     assert result.outcome == "changed"
-    page = PdfReader(BytesIO(result.artifact.read_bytes())).pages[0]
+    page = PdfReader(BytesIO(result.read_bytes())).pages[0]
     assert page.images[0].image.mode == "RGB"
     assert result.report.transparency_flattened == ("A" in mode)
 
@@ -125,10 +121,10 @@ def test_alpha_and_colour_key_transparency_on_white(mode):
             options["transparency"] = 0
         image.save(output, format="PNG", **options)
         source = output.getvalue()
-    result = PillowImageToPdfConverter().normalize(NormalizationRequest(source=source, output_path=None))
+    result = PillowImageToPdfConverter().normalize(source=source, output_path=None)
     assert result.outcome == "changed"
     assert result.report.transparency_flattened
-    extracted = PdfReader(BytesIO(result.artifact.read_bytes())).pages[0].images[0].image
+    extracted = PdfReader(BytesIO(result.read_bytes())).pages[0].images[0].image
     assert all(channel >= 250 for channel in extracted.getpixel((36, 18)))
 
 
@@ -143,25 +139,25 @@ def test_multiple_frames_rejected_without_output(image_format, tmp_path):
     with Image.new("RGB", (72, 36), "red") as first, Image.new("RGB", (72, 36), "blue") as second, BytesIO() as output:
         first.save(output, format=image_format, save_all=True, append_images=[second])
         source = output.getvalue()
-    request = NormalizationRequest(source=source, output_path=tmp_path / "result.pdf")
-    result = PillowImageToPdfConverter().normalize(request)
-    assert result.artifact is None
+    request = dict(source=source, output_path=tmp_path / "result.pdf")
+    result = PillowImageToPdfConverter().normalize(**request)
+    assert result.data is result.path is None
     assert result.report.issues[0].code == ImageToPdfFinding.MULTIPLE_FRAMES
-    assert request.source.read_bytes() == source
+    assert source_bytes(request["source"]) == source
     assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("image_format", ["GIF", "BMP", "WEBP"])
 def test_unsupported_formats(image_format):
-    result = PillowImageToPdfConverter().normalize(NormalizationRequest(source=encoded(image_format, dpi=None), output_path=None))
-    assert result.artifact is None
+    result = PillowImageToPdfConverter().normalize(source=encoded(image_format, dpi=None), output_path=None)
+    assert result.data is result.path is None
     assert result.report.issues[0].code == ImageToPdfFinding.UNSUPPORTED_FORMAT
 
 
 @pytest.mark.parametrize("source", [b"", b"not an image", b"\x89PNG\r\n\x1a\n"])
 def test_malformed_images_fail_safely(source, tmp_path):
-    result = PillowImageToPdfConverter().normalize(NormalizationRequest(source=source, output_path=tmp_path / "result.pdf"))
-    assert result.artifact is None
+    result = PillowImageToPdfConverter().normalize(source=source, output_path=tmp_path / "result.pdf")
+    assert result.data is result.path is None
     assert result.report.issues[0].code == ImageToPdfFinding.DECODE_FAILED
     assert not list(tmp_path.iterdir())
 
@@ -174,8 +170,8 @@ def test_broken_pixel_data_loaded_before_success(monkeypatch):
 
     from PIL import PngImagePlugin
     monkeypatch.setattr(PngImagePlugin.PngImageFile, "load", broken_load)
-    result = PillowImageToPdfConverter().normalize(NormalizationRequest(source=source, output_path=None))
-    assert result.artifact is None
+    result = PillowImageToPdfConverter().normalize(source=source, output_path=None)
+    assert result.data is result.path is None
     assert result.report.issues[0].code == ImageToPdfFinding.DECODE_FAILED
     assert "private" not in result.report.model_dump_json()
 
@@ -189,8 +185,8 @@ def test_encoder_failure_safe_and_scratch_removed(error, monkeypatch, tmp_path):
         raise error
 
     monkeypatch.setattr(Image.Image, "save", broken_save)
-    result = PillowImageToPdfConverter().normalize(NormalizationRequest(source=source, output_path=tmp_path / "result.pdf"))
-    assert result.artifact is None
+    result = PillowImageToPdfConverter().normalize(source=source, output_path=tmp_path / "result.pdf")
+    assert result.data is result.path is None
     assert result.report.issues[0].code == ImageToPdfFinding.ENCODE_FAILED
     assert "private" not in result.report.model_dump_json()
     assert not list(tmp_path.iterdir())
@@ -227,7 +223,7 @@ def test_publish_error_cleans_scratch(monkeypatch, tmp_path):
 
     monkeypatch.setattr(io.os, "link", broken_link)
     with pytest.raises(OSError, match="destination error"):
-        PillowImageToPdfConverter().normalize(NormalizationRequest(source=encoded(), output_path=tmp_path / "result.pdf"))
+        PillowImageToPdfConverter().normalize(source=encoded(), output_path=tmp_path / "result.pdf")
     assert not list(tmp_path.iterdir())
 
 
@@ -240,8 +236,8 @@ def test_existing_destination_and_original_preserved(same_source, tmp_path):
     if not same_source:
         destination.write_bytes(b"existing file")
     with pytest.raises(FileExistsError):
-        PillowImageToPdfConverter().normalize(NormalizationRequest(source=source, output_path=destination))
-    assert source.read_bytes() == original
+        PillowImageToPdfConverter().normalize(source=source, output_path=destination)
+    assert source_bytes(source) == original
     assert destination.read_bytes() == (original if same_source else b"existing file")
     assert not list(tmp_path.glob(".raggae-*.part"))
 
@@ -252,9 +248,9 @@ def test_contract_and_unused_settings():
     assert worker.name == "normalization_pillow_image_to_pdf"
     assert not hasattr(worker, "implementation")
     assert not hasattr(worker, "version")
-    with pytest.raises(TypeError, match="NormalizationRequest"):
+    with pytest.raises(TypeError, match="source must be a path"):
         worker.normalize({})
-    result = worker.normalize(NormalizationRequest(source=Artifact(data=encoded(), password="unused-secret"), output_path=None,  declared_encoding="ascii"))
+    result = worker.normalize(source=encoded(), output_path=None)
     assert result.outcome == "changed"
     assert "unused-secret" not in repr(result)
 

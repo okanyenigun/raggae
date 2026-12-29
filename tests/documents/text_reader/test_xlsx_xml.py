@@ -23,7 +23,7 @@ from raggae.documents.layout_analysis.models import (
     XlsxSheetLocation,
 )
 from raggae.documents.layout_analysis.region_discovery.xlsx import XlsxLayoutAnalyzer
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.text_reader import (
     TextContentFormat,
     TextReader,
@@ -100,7 +100,7 @@ def table_book():
 def with_illegal_character(monkeypatch, marker="BAD"):
     """Cell text holding a control character; real files cannot (XML 1.0 forbids it)."""
     from raggae.documents.text_reader.xlsx import book as workbook_rows
-    from raggae.documents.text_reader.xlsx import values
+    from raggae.documents.shared import xlsx_text as values
 
     real = workbook_rows.Book.rows
 
@@ -462,7 +462,7 @@ def sheet_layout(*ranges, sheet="Prices"):
 def test_layout_regions_give_one_block_per_row_with_region_ids():
     data = save(table_book())
     layout = XlsxLayoutAnalyzer().analyze(data)
-    result = XlsxXmlTextReader().read(data, layout=layout)
+    result = XlsxXmlTextReader().read(data, layout=layout, region_ids=[r.id for r in layout.regions])
     assert result.outcome == "success" and not result.findings
     assert {block.region_id for block in result.blocks} == {layout.regions[0].id}
     assert [a["row"] for a, _ in rows(result)] == ["2", "3"]

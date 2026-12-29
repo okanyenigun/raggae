@@ -2,8 +2,11 @@
 
 import csv
 import re
+import asyncio
+from collections.abc import Iterator
+from pathlib import Path
 from io import StringIO
-from typing import BinaryIO, Unpack, overload
+from typing import BinaryIO
 from .models import (
     CsvFormulaFinding,
     CsvFormulaIssue,
@@ -12,8 +15,7 @@ from .models import (
 )
 from ...io import SharedInputOutputHandler
 from ...utils import write_all_bytes
-from ...models import NormalizationRequest, NormalizationResult
-from ...request import NormalizationArguments, resolve_request
+from ...models import NormalizationResult, NormalizationSource
 
 
 # Preserve conventional signed decimal/scientific numbers, not arbitrary float()
@@ -31,28 +33,27 @@ class CsvFormulaSanitizer:
     def name(self) -> str:
         return "normalization_csv_formula"
 
-    @overload
-    def normalize(
-        self, request: NormalizationRequest
-    ) -> NormalizationResult[CsvFormulaReport]: ...
-
-    @overload
-    def normalize(
-        self, **kwargs: Unpack[NormalizationArguments]
-    ) -> NormalizationResult[CsvFormulaReport]: ...
+    async def normalize_async(
+        self,
+        source: NormalizationSource,
+        *,
+        output_path: Path | str | None = None,
+    ) -> NormalizationResult[CsvFormulaReport]:
+        """``normalize``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.normalize, source, output_path=output_path)
 
     def normalize(
         self,
-        request: NormalizationRequest | None = None,
-        **kwargs: object,
+        source: NormalizationSource,
+        *,
+        output_path: Path | str | None = None,
     ) -> NormalizationResult[CsvFormulaReport]:
-        request = resolve_request(request, kwargs)
-        report, artifact = self._io_handler.execute(
-            source=request.source,
-            output_path=request.output_path,
+        """Normalize ``source`` (a path or bytes) in memory, or into ``output_path`` when given."""
+        return self._io_handler.execute(
+            source=source,
+            output_path=output_path,
             transform=self._transform,
         )
-        return NormalizationResult(artifact=artifact, report=report)
 
     def _transform(self, source: BinaryIO, output: BinaryIO) -> CsvFormulaReport:
         try:
@@ -61,25 +62,22 @@ class CsvFormulaSanitizer:
             bom = text.startswith("\ufeff")
             if bom:
                 text = text[1:]
-            with StringIO(text, newline="") as reader:
-                rows = list(csv.reader(reader, dialect="excel", strict=True))
+            # Rows are read one at a time, here and below: a long file's do not fit in memory.
+            count = sum(
+                self._formula_like(cell) for row in self._rows(text) for cell in row
+            )
         except (UnicodeDecodeError, csv.Error):
             return self._failure(
                 CsvFormulaFinding.DECODE_FAILED,
                 "CSV source must be valid UTF-8 and readable comma-separated CSV.",
             )
-        count = 0
-        for row in rows:
-            for index, cell in enumerate(row):
-                if self._formula_like(cell):
-                    row[index] = "'" + cell
-                    count += 1
         if count == 0:
             return CsvFormulaReport(outcome=CsvFormulaOutcome.NO_CHANGE)
         try:
             with StringIO(newline="") as destination:
                 csv.writer(destination, dialect="excel", lineterminator="\n").writerows(
-                    rows
+                    ["'" + cell if self._formula_like(cell) else cell for cell in row]
+                    for row in self._rows(text)
                 )
                 rendered = destination.getvalue()
             if bom:
@@ -91,6 +89,10 @@ class CsvFormulaSanitizer:
             )
         write_all_bytes(output, data)
         return CsvFormulaReport(outcome=CsvFormulaOutcome.CHANGED, changed_cells=count)
+
+    @staticmethod
+    def _rows(text: str) -> Iterator[list[str]]:
+        return csv.reader(StringIO(text, newline=""), dialect="excel", strict=True)
 
     @staticmethod
     def _failure(code: CsvFormulaFinding, message: str) -> CsvFormulaReport:

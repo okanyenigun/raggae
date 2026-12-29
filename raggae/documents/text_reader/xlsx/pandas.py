@@ -1,5 +1,6 @@
 """Read Excel sheets with pandas, one labelled row per block."""
 
+import asyncio
 import io
 import warnings
 from collections.abc import Mapping, Sequence
@@ -7,8 +8,9 @@ from pathlib import Path
 from stat import S_ISREG
 from typing import Any
 from zipfile import BadZipFile, ZipFile
+from ..utils.sources import reads_whole_documents
 from .book import is_worksheet
-from .values import cell_text
+from ...shared.xlsx_text import cell_text
 from ..models import FindingCode, TextBlock, TextReadFinding, TextReadResult
 from ..utils.pandas_tables import (
     EXCEL_OPTIONS,
@@ -19,7 +21,7 @@ from ..utils.pandas_tables import (
 )
 from ..utils.sources import failure, prepare_source
 from ...layout_analysis.models import LayoutAnalysisResult
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact
 
 
 class PandasExcelTextReader:
@@ -49,6 +51,19 @@ class PandasExcelTextReader:
     def name(self) -> str:
         return "text_reader_pandas_excel"
 
+    async def read_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TextReadResult:
+        """``read``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.read, source, layout=layout, region_ids=region_ids
+        )
+
+    @reads_whole_documents
     def read(
         self,
         source: Path | str | bytes | Artifact,
@@ -167,6 +182,7 @@ class PandasExcelTextReader:
                                     ],
                                 ),
                                 page_index=index,
+                                sheet_name=name,
                             )
                         )
                     missing = PandasExcelTextReader._missing_results(

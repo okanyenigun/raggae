@@ -15,12 +15,25 @@ from raggae.documents import layout_analysis
         ("region_discovery", "pptx", "PptxLayoutAnalyzer", "PptxLayoutPolicy"),
         ("region_discovery", "xlsx", "XlsxLayoutAnalyzer", "XlsxLayoutPolicy"),
         ("region_discovery", "html", "HtmlLayoutAnalyzer", "HtmlLayoutPolicy"),
+        ("region_discovery", "markdown", "MarkdownLayoutAnalyzer", "MarkdownLayoutPolicy"),
         ("region_discovery", "visual", "VisualLayoutAnalyzer", "VisualLayoutPolicy"),
         (
             "map_analysis",
             "reading_order",
             "GeometricReadingOrderResolver",
             "ReadingOrderPolicy",
+        ),
+        (
+            "map_analysis",
+            "reading_order",
+            "PairwiseReadingOrderResolver",
+            "PairwiseReadingOrderPolicy",
+        ),
+        (
+            "map_analysis",
+            "reading_order",
+            "LearnedReadingOrderResolver",
+            "LearnedReadingOrderPolicy",
         ),
         (
             "map_analysis",

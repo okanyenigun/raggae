@@ -1,7 +1,9 @@
+import asyncio
 import csv
 import codecs
 from io import StringIO
 from pathlib import Path
+from typing import Any
 from .policy import ActiveContentPolicy, ActiveContentFinding
 from ..utils import require_path, applicability, unreadable, make_finding
 from ...schemas.result import CheckOutcome
@@ -14,13 +16,31 @@ class CsvActiveContentProbe:
     CSV has no formulas — it is plain text — so a cell beginning ``=`` was put
     there to execute when someone opens the file in Excel. The same cell inside an
     ``.xlsx`` is unremarkable, which is why this probe covers only CSV.
+
+    Configure it with an ``ActiveContentPolicy``, or with the policy's fields as keywords
+    (``CsvActiveContentProbe(allowed_reference_hosts={"example.com"})``), not both.
     """
 
     _PREFIXES = ("=", "+", "-", "@")
 
-    def __init__(self, policy: ActiveContentPolicy | None = None) -> None:
-        self._policy = policy or ActiveContentPolicy()
+    def __init__(
+        self, policy: ActiveContentPolicy | None = None, **settings: Any
+    ) -> None:
+        if policy is not None and settings:
+            raise TypeError(
+                "pass an ActiveContentPolicy or its fields as keywords, not both"
+            )
+        self._policy = policy if policy is not None else ActiveContentPolicy(**settings)
         self._referenced_samples = 5
+
+    async def check_async(
+        self,
+        path: Path,
+        detected_format: str | None = None,
+        password: str | None = None,
+    ) -> CheckOutcome:
+        """``check``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.check, path, detected_format, password)
 
     def check(
         self,

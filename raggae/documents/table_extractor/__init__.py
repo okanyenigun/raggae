@@ -1,6 +1,7 @@
 """Independent document table extractors and their common output contract."""
 
 from .base import TableExtractor
+from .coordinators import DocumentTableExtractor, DocumentTables
 from .csv import CsvTableExtractor
 from .models import (
     ExtractedTable,
@@ -20,6 +21,8 @@ from .pptx import PptxTableExtractor
 from .xlsx import XlsxTableExtractor
 
 __all__ = [
+    "DocumentTableExtractor",
+    "DocumentTables",
     "CsvTableExtractor",
     "DoclingTableExtractor",
     "DocxTableExtractor",

@@ -1,5 +1,6 @@
 """Pictures in a Word document's main body, with python-docx."""
 
+import asyncio
 from collections.abc import Sequence
 from io import BytesIO
 from pathlib import Path
@@ -37,7 +38,7 @@ from ...layout_analysis.models import (
     LayoutAnalysisResult,
     LayoutRegion,
 )
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact
 from ...shared.sources import as_artifact
 
 # Parts whose pictures are outside the main body.
@@ -88,6 +89,18 @@ class DocxImageExtractor:
     @property
     def name(self) -> str:
         return "image_extractor_docx"
+
+    async def extract_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> ImageExtractResult:
+        """``extract``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.extract, source, layout=layout, region_ids=region_ids
+        )
 
     def extract(
         self,

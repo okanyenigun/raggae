@@ -1,16 +1,26 @@
 """Represent each worksheet row as JSON content with its sheet and row number."""
 
+import asyncio
 import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from .book import Book
 from .flow import read_workbook
-from .geometry import Box, Owned, contains, range_box
-from .values import MISSING, CellValues, number, require_cell_values, temporal
 from ..models import TextBlock, TextContentFormat, TextReadFinding, TextReadResult
+from ...shared.xlsx_text import (
+    Box,
+    CellValues,
+    MISSING,
+    Owned,
+    contains,
+    number,
+    range_box,
+    require_cell_values,
+    temporal,
+)
 from ...layout_analysis.models import LayoutAnalysisResult, LayoutRegion
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact
 
 
 class XlsxJsonTextReader:
@@ -32,6 +42,18 @@ class XlsxJsonTextReader:
     @property
     def name(self) -> str:
         return "text_reader_xlsx_json"
+
+    async def read_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TextReadResult:
+        """``read``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.read, source, layout=layout, region_ids=region_ids
+        )
 
     def read(
         self,
@@ -63,8 +85,7 @@ class XlsxJsonTextReader:
         from openpyxl.utils.cell import get_column_letter
 
         tables = [
-            (range_box(table.ref), table)
-            for table in book.formulas[name].tables.values()
+            (range_box(table.ref), table) for table in book.frame[name].tables.values()
         ]
         blocks: list[TextBlock] = []
         missing = 0
@@ -103,6 +124,7 @@ class XlsxJsonTextReader:
                 TextBlock(
                     text=json.dumps(content, separators=(",", ":"), allow_nan=False),
                     page_index=index,
+                    sheet_name=name,
                     content_format=TextContentFormat.JSON,
                     region_id=None if region is None else region.id,
                 )

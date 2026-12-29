@@ -9,6 +9,7 @@ import csv
 import io
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from typing import TextIO
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,15 +44,19 @@ def require_header(header: bool) -> bool:
     return header
 
 
-def parsed_rows(text: str, *, delimiter: str) -> Iterator[CsvRow | CsvParseError]:
+def parsed_rows(
+    text: str | TextIO, *, delimiter: str
+) -> Iterator[CsvRow | CsvParseError]:
     """Yield nonblank logical records in source order, keeping every field a string.
+
+    From an open file (``newline=""``), records are read one at a time, never all at once.
 
     Quoted fields may span lines and keep their original line endings. Only
     CR, LF, and CRLF end records; Unicode line separators are field content.
     Blank lines are skipped. Parsing ends at the first malformed record.
     """
     reader = csv.reader(
-        io.StringIO(text, newline=""),
+        io.StringIO(text, newline="") if isinstance(text, str) else text,
         delimiter=delimiter,
         quotechar='"',
         doublequote=True,

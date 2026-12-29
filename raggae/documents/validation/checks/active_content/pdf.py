@@ -1,6 +1,8 @@
+import asyncio
 import pikepdf
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 from .base import reference_finding
 from .policy import ActiveContentPolicy, ActiveContentFinding, ACTIVE_CATEGORY_MESSAGES
 from ..utils import require_path, applicability, unreadable, make_finding
@@ -19,10 +21,28 @@ class PdfActiveContentProbe:
     A PDF can run JavaScript when it opens, start an external program, or fetch a
     URL — none of which we will do, and all of which the next person to open it in
     Acrobat might.
+
+    Configure it with an ``ActiveContentPolicy``, or with the policy's fields as keywords
+    (``PdfActiveContentProbe(allowed_reference_hosts={"example.com"})``), not both.
     """
 
-    def __init__(self, policy: ActiveContentPolicy | None = None) -> None:
-        self._policy = policy or ActiveContentPolicy()
+    def __init__(
+        self, policy: ActiveContentPolicy | None = None, **settings: Any
+    ) -> None:
+        if policy is not None and settings:
+            raise TypeError(
+                "pass an ActiveContentPolicy or its fields as keywords, not both"
+            )
+        self._policy = policy if policy is not None else ActiveContentPolicy(**settings)
+
+    async def check_async(
+        self,
+        path: Path,
+        detected_format: str | None = None,
+        password: str | None = None,
+    ) -> CheckOutcome:
+        """``check``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.check, path, detected_format, password)
 
     def check(
         self,

@@ -3,23 +3,23 @@
 from io import BytesIO
 
 import pytest
+
+from tests.documents.normalization.helpers import source_bytes
 from pydantic import ValidationError
 
 from raggae.documents.normalization import (
-    Artifact,
     HtmlMetadataFinding,
     HtmlMetadataIssue,
     NormalizationWorker,
     HtmlMetadataReport,
     HtmlMetadataSanitizer,
-    NormalizationRequest,
     NormalizationResult,
     StrictTextEncodingNormalizer,
 )
 from raggae.documents.normalization.sanitization.html_metadata.parser import MetadataParser
 
 
-@pytest.mark.parametrize("source_kind", ["bytes", "path", "artifact"])
+@pytest.mark.parametrize("source_kind", ["bytes", "path"])
 @pytest.mark.parametrize("disk", [False, True])
 def test_all_standard_names_removed_and_other_bytes_preserved(source_kind, disk, tmp_path):
     tags = [f'<meta name="{name}" content="Private value">' for name in ["author", "creator", "description", "generator", "keywords"]]
@@ -35,11 +35,9 @@ def test_all_standard_names_removed_and_other_bytes_preserved(source_kind, disk,
         path = tmp_path / "input.bin"
         path.write_bytes(original)
         source = path
-    elif source_kind == "artifact":
-        source = Artifact(data=original)
     destination = tmp_path / "clean.html" if disk else None
-    request = NormalizationRequest(source=source, output_path=destination)
-    result = HtmlMetadataSanitizer().normalize(request)
+    request = dict(source=source, output_path=destination)
+    result = HtmlMetadataSanitizer().normalize(**request)
     assert type(result) is NormalizationResult
     assert result.outcome == "changed"
     assert result.report.removed_tags == 5
@@ -47,9 +45,9 @@ def test_all_standard_names_removed_and_other_bytes_preserved(source_kind, disk,
     expected = text
     for tag in tags:
         expected = expected.replace(tag, "")
-    assert result.artifact.read_bytes() == expected.encode("utf-8")
-    assert result.artifact.path == destination
-    assert request.source.read_bytes() == original
+    assert result.read_bytes() == expected.encode("utf-8")
+    assert result.path == destination
+    assert source_bytes(request["source"]) == original
     assert "Private value" not in result.report.model_dump_json()
     assert not list(tmp_path.glob(".raggae-*.part"))
     assert HtmlMetadataReport.model_validate_json(result.report.model_dump_json()) == result.report
@@ -58,11 +56,9 @@ def test_all_standard_names_removed_and_other_bytes_preserved(source_kind, disk,
 @pytest.mark.parametrize("name", ["author", "creator", "description", "generator", "keywords"])
 @pytest.mark.parametrize("attribute", ["name", "property"])
 def test_each_name_or_property_selected(name, attribute):
-    result = HtmlMetadataSanitizer().normalize(NormalizationRequest(
-        source=f'<meta {attribute}="{name}" content="private"><p>Keep</p>'.encode(), output_path=None,
-    ))
+    result = HtmlMetadataSanitizer().normalize(source=f'<meta {attribute}="{name}" content="private"><p>Keep</p>'.encode(), output_path=None)
     assert result.report.removed_tags == 1
-    assert result.artifact.data == b"<p>Keep</p>"
+    assert result.data == b"<p>Keep</p>"
 
 
 @pytest.mark.parametrize("tag", [
@@ -72,9 +68,9 @@ def test_each_name_or_property_selected(name, attribute):
     '<meta name="author" content="contains > inside quotes">',
 ])
 def test_case_entities_quoting_duplicates_and_selfclosing(tag):
-    result = HtmlMetadataSanitizer().normalize(NormalizationRequest(source=(tag + "Keep").encode(), output_path=None))
+    result = HtmlMetadataSanitizer().normalize(source=(tag + "Keep").encode(), output_path=None)
     assert result.report.removed_tags == 1
-    assert result.artifact.data == b"Keep"
+    assert result.data == b"Keep"
 
 
 @pytest.mark.parametrize("tag", [
@@ -84,11 +80,9 @@ def test_case_entities_quoting_duplicates_and_selfclosing(tag):
     '<meta name="author" http-equiv=" Content-Type " content="text/html; charset=utf-8">',
 ])
 def test_encoding_declarations_preserved_even_on_changed_documents(tag):
-    result = HtmlMetadataSanitizer().normalize(NormalizationRequest(
-        source=(tag + '<meta name="author" content="private"><p>Keep</p>').encode(), output_path=None,
-    ))
+    result = HtmlMetadataSanitizer().normalize(source=(tag + '<meta name="author" content="private"><p>Keep</p>').encode(), output_path=None)
     assert result.report.removed_tags == 1
-    assert result.artifact.data == (tag + "<p>Keep</p>").encode()
+    assert result.data == (tag + "<p>Keep</p>").encode()
 
 
 @pytest.mark.parametrize("text", [
@@ -98,10 +92,10 @@ def test_encoding_declarations_preserved_even_on_changed_documents(tag):
     '\ufeff<!DOCTYPE html>\r\n<p>Keep author in visible text</p>',
 ])
 def test_exact_noops_return_original(text, tmp_path):
-    artifact = Artifact(data=text.encode("utf-8"))
-    result = HtmlMetadataSanitizer().normalize(NormalizationRequest(source=artifact, output_path=tmp_path / "unused.html"))
+    artifact = text.encode("utf-8")
+    result = HtmlMetadataSanitizer().normalize(source=artifact, output_path=tmp_path / "unused.html")
     assert result.outcome == "no_change"
-    assert result.artifact is artifact
+    assert result.data is artifact
     assert result.report.removed_tags == 0
     assert not list(tmp_path.iterdir())
 
@@ -110,49 +104,42 @@ def test_exact_noops_return_original(text, tmp_path):
 def test_exact_offsets_with_unicode_and_line_breaks(prefix):
     tag = '<meta\n name="author"\r\n content="private">'
     suffix = "\r\nKeep &amp; after"
-    result = HtmlMetadataSanitizer().normalize(NormalizationRequest(source=(prefix + tag + suffix).encode(), output_path=None))
-    assert result.artifact.data == (prefix + suffix).encode()
+    result = HtmlMetadataSanitizer().normalize(source=(prefix + tag + suffix).encode(), output_path=None)
+    assert result.data == (prefix + suffix).encode()
 
 
 def test_removed_tag_can_leave_empty_output():
-    result = HtmlMetadataSanitizer().normalize(NormalizationRequest(source=b'<meta name="author">', output_path=None))
+    result = HtmlMetadataSanitizer().normalize(source=b'<meta name="author">', output_path=None)
     assert result.outcome == "changed"
-    assert result.artifact.data == b""
+    assert result.data == b""
 
 
 def test_scripts_and_other_private_content_not_removed():
     keep = '<title>Private title</title><p>Author: Jane</p><!-- Jane --><script>run()</script><meta property="og:description" content="Keep">'
-    result = HtmlMetadataSanitizer().normalize(NormalizationRequest(
-        source=(keep + '<meta name="description" content="Remove">').encode(), output_path=None,
-    ))
-    assert result.artifact.data == keep.encode()
+    result = HtmlMetadataSanitizer().normalize(source=(keep + '<meta name="description" content="Remove">').encode(), output_path=None)
+    assert result.data == keep.encode()
 
 
 @pytest.mark.parametrize("data", [b"\xff", b'<meta name="author">caf\xe9', b'<meta name="author">\xc3'])
 def test_invalid_utf8_has_no_output(data, tmp_path):
-    result = HtmlMetadataSanitizer().normalize(NormalizationRequest(source=data, output_path=tmp_path / "output.html"))
-    assert result.artifact is None
+    result = HtmlMetadataSanitizer().normalize(source=data, output_path=tmp_path / "output.html")
+    assert result.data is result.path is None
     assert result.report.issues[0].code == HtmlMetadataFinding.DECODE_FAILED
     assert not list(tmp_path.iterdir())
 
 
 def test_text_worker_can_prepare_legacy_html():
-    prepared = StrictTextEncodingNormalizer().normalize(NormalizationRequest(
-        source=b'<meta name="author"><p>caf\xe9</p>', output_path=None, declared_encoding="cp1252",
-    ))
-    result = HtmlMetadataSanitizer().normalize(NormalizationRequest(source=prepared.artifact, output_path=None))
-    assert result.artifact.data == "<p>café</p>".encode()
+    prepared = StrictTextEncodingNormalizer().normalize(source=b'<meta name="author"><p>caf\xe9</p>', output_path=None, declared_encoding="cp1252")
+    result = HtmlMetadataSanitizer().normalize(source=prepared.data, output_path=None)
+    assert result.data == "<p>café</p>".encode()
 
 
 def test_idempotent_and_shared_settings_ignored():
     worker = HtmlMetadataSanitizer()
-    first = worker.normalize(NormalizationRequest(
-        source=Artifact(data=b'<meta name="author"><p>Keep</p>', password="unused-secret"), output_path=None,
-         declared_encoding="ascii",
-    ))
-    second = worker.normalize(NormalizationRequest(source=first.artifact, output_path=None))
+    first = worker.normalize(source=b'<meta name="author"><p>Keep</p>', output_path=None)
+    second = worker.normalize(source=first.data, output_path=None)
     assert second.outcome == "no_change"
-    assert second.artifact is first.artifact
+    assert second.data is first.data
     assert "unused-secret" not in repr(first)
 
 
@@ -162,8 +149,8 @@ def test_parser_error_safe_and_output_cleaned(error, monkeypatch, tmp_path):
         raise error
 
     monkeypatch.setattr(MetadataParser, "feed", broken_feed)
-    result = HtmlMetadataSanitizer().normalize(NormalizationRequest(source=b'<meta name="author">', output_path=tmp_path / "output.html"))
-    assert result.artifact is None
+    result = HtmlMetadataSanitizer().normalize(source=b'<meta name="author">', output_path=tmp_path / "output.html")
+    assert result.data is result.path is None
     assert result.report.issues[0].code == HtmlMetadataFinding.SANITIZATION_FAILED
     assert result.report.removed_tags == 0
     assert "private" not in result.report.model_dump_json()
@@ -188,7 +175,7 @@ def test_partial_output_failure_propagates_after_cleanup(monkeypatch, tmp_path):
 
     monkeypatch.setattr(worker, "_transform", wrapped)
     with pytest.raises(OSError) as caught:
-        worker.normalize(NormalizationRequest(source=b'<meta name="author"><p>Keep</p>', output_path=tmp_path / "output.html"))
+        worker.normalize(source=b'<meta name="author"><p>Keep</p>', output_path=tmp_path / "output.html")
     assert caught.value is error
     assert not list(tmp_path.iterdir())
 
@@ -220,7 +207,7 @@ def test_existing_destination_never_overwritten(tmp_path):
     original = b'<meta name="author">'
     path.write_bytes(original)
     with pytest.raises(FileExistsError):
-        HtmlMetadataSanitizer().normalize(NormalizationRequest(source=path, output_path=path))
+        HtmlMetadataSanitizer().normalize(source=path, output_path=path)
     assert path.read_bytes() == original
 
 
@@ -230,7 +217,7 @@ def test_worker_contract():
     assert worker.name == "normalization_html_metadata"
     assert not hasattr(worker, "implementation")
     assert not hasattr(worker, "version")
-    with pytest.raises(TypeError, match="NormalizationRequest"):
+    with pytest.raises(TypeError, match="source must be a path"):
         worker.normalize({})
 
 

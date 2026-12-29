@@ -1,11 +1,12 @@
 """Render one Office document using a separately installed LibreOffice."""
 
+import asyncio
 import shutil
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import BinaryIO, cast, Unpack, overload
-from .office_models import (
+from typing import BinaryIO, cast
+from .models import (
     OfficeSourceFormat,
     OfficeToPdfFinding,
     OfficeToPdfIssue,
@@ -14,8 +15,7 @@ from .office_models import (
 )
 from ..io import SharedInputOutputHandler
 from ..utils import require_executable, require_timeout_seconds
-from ..models import NormalizationRequest, NormalizationResult
-from ..request import NormalizationArguments, resolve_request
+from ..models import NormalizationResult, NormalizationSource
 
 
 _FORMATS = frozenset({"docx", "xlsx", "pptx"})
@@ -51,28 +51,27 @@ class LibreOfficeToPdfConverter:
     def source_format(self) -> OfficeSourceFormat:
         return self._source_format
 
-    @overload
-    def normalize(
-        self, request: NormalizationRequest
-    ) -> NormalizationResult[OfficeToPdfReport]: ...
-
-    @overload
-    def normalize(
-        self, **kwargs: Unpack[NormalizationArguments]
-    ) -> NormalizationResult[OfficeToPdfReport]: ...
+    async def normalize_async(
+        self,
+        source: NormalizationSource,
+        *,
+        output_path: Path | str | None = None,
+    ) -> NormalizationResult[OfficeToPdfReport]:
+        """``normalize``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.normalize, source, output_path=output_path)
 
     def normalize(
         self,
-        request: NormalizationRequest | None = None,
-        **kwargs: object,
+        source: NormalizationSource,
+        *,
+        output_path: Path | str | None = None,
     ) -> NormalizationResult[OfficeToPdfReport]:
-        request = resolve_request(request, kwargs)
-        report, artifact = self._io_handler.execute(
-            source=request.source,
-            output_path=request.output_path,
+        """Normalize ``source`` (a path or bytes) in memory, or into ``output_path`` when given."""
+        return self._io_handler.execute(
+            source=source,
+            output_path=output_path,
             transform=self._transform,
         )
-        return NormalizationResult(report=report, artifact=artifact)
 
     def _transform(self, source: BinaryIO, output: BinaryIO) -> OfficeToPdfReport:
         candidates = (

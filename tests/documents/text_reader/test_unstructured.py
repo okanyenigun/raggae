@@ -11,7 +11,7 @@ from io import BytesIO
 import pytest
 
 from raggae.documents.layout_analysis.region_discovery.html import HtmlLayoutAnalyzer
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.text_reader import (
     TextReader,
     TextReadResult,
@@ -418,7 +418,7 @@ def test_layout_regions_are_rejected_before_source_io(
         type(tmp_path), "open", lambda *a, **k: pytest.fail("must not open")
     )
     reader = reader_class()
-    result = reader.read(tmp_path / "missing", layout=layout)
+    result = reader.read(tmp_path / "missing", layout=layout, region_ids=[region.id for region in layout.regions])
     assert result.outcome == "failed" and not result.blocks
     assert set(codes(result)) == {"selection_unsupported"}
     empty = reader.read(tmp_path / "missing", layout=layout, region_ids=[])

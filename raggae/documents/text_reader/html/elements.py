@@ -1,5 +1,6 @@
 """Read stored HTML text by element, without running scripts or applying CSS."""
 
+import asyncio
 import warnings
 from collections.abc import Sequence
 from pathlib import Path
@@ -11,14 +12,14 @@ from ..utils.sources import (
     nothing_selected,
     read_source_text,
     require_encoding,
-    select_regions,
+    select_text_regions,
 )
 from ...layout_analysis.models import (
     HtmlElementLocation,
     LayoutAnalysisResult,
     LayoutRegion,
 )
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact
 from ...shared.html_text import (
     BLOCK_LEVEL,
     HEADINGS,
@@ -28,6 +29,7 @@ from ...shared.html_text import (
     TextLines,
     alt,
     element_text,
+    is_page_frame,
     is_tag,
     is_text,
     lineage,
@@ -47,7 +49,12 @@ class HtmlTextReader:
     joined by `` | ``. Image alt text is read as text. Scripts, styles,
     comments, templates, ``noscript``, and ``<head>`` (including ``<title>``)
     are never read; elements with the ``hidden`` attribute are skipped with a
-    finding. Nothing is fetched or executed and CSS is not applied.
+    finding, and so are menus (``<nav>``) and the page's own ``<header>`` and
+    ``<footer>``, unless they hold an ``<h1>`` or the page's content. Nothing is
+    fetched or executed and CSS is not applied.
+
+    With a layout and no ``region_ids``, a picture that ``HtmlImageExtractor``
+    cannot give, because it is in another file or an SVG, is read as its alt text.
     """
 
     _OWN_BLOCK = HEADINGS | TEXT_BLOCKS | {"table"}
@@ -55,8 +62,10 @@ class HtmlTextReader:
     _INFORMATIONAL = frozenset(
         {
             FindingCode.EMPTY,
+            FindingCode.NOTHING_SELECTED,
             FindingCode.HIDDEN_SKIPPED,
             FindingCode.UNSUPPORTED_CONTENT,
+            FindingCode.OTHER_PARTS_UNREAD,
         }
     )
 
@@ -67,6 +76,18 @@ class HtmlTextReader:
     def name(self) -> str:
         return "text_reader_html"
 
+    async def read_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TextReadResult:
+        """``read``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.read, source, layout=layout, region_ids=region_ids
+        )
+
     def read(
         self,
         source: Path | str | bytes | Artifact,
@@ -75,8 +96,9 @@ class HtmlTextReader:
         region_ids: Sequence[str] | None = None,
     ) -> TextReadResult:
         artifact = as_artifact(source)
-        selected = select_regions(layout, region_ids)
-        if selected == ():
+        selected = select_text_regions(layout, region_ids)
+        whole = layout is not None and region_ids is None
+        if selected == () and not whole:
             return nothing_selected(self.name)
         text = read_source_text(artifact, encoding=self._encoding, reader=self.name)
         if isinstance(text, TextReadResult):
@@ -93,7 +115,16 @@ class HtmlTextReader:
                 document = BeautifulSoup(text, "html.parser")
             if selected is None:
                 return self._read_document(document)
-            return self._read_regions(document, selected)
+            if not whole or layout is None:
+                return self._read_regions(document, selected)
+            selected = self._with_unread_pictures(document, layout, selected)
+            frame = any(
+                is_page_frame(element)
+                for element in document.find_all(["nav", "header", "footer"])
+            )
+            if not selected and not frame:
+                return nothing_selected(self.name)
+            return self._read_regions(document, selected, frame=frame)
         except RecursionError:
             return failure(
                 self.name,
@@ -130,6 +161,10 @@ class HtmlTextReader:
                 if child.has_attr("hidden"):
                     notes.add(FindingCode.HIDDEN_SKIPPED)
                     continue
+                if is_page_frame(child):
+                    flush()
+                    notes.add(FindingCode.OTHER_PARTS_UNREAD)
+                    continue
                 if name in UNSUPPORTED:
                     notes.add(FindingCode.UNSUPPORTED_CONTENT)
                     continue
@@ -164,10 +199,48 @@ class HtmlTextReader:
             findings=tuple(findings),
         )
 
+    @staticmethod
+    def _with_unread_pictures(
+        document: Any, layout: LayoutAnalysisResult, selected: tuple[LayoutRegion, ...]
+    ) -> tuple[LayoutRegion, ...]:
+        """``selected`` and, in the layout's order, the pictures with an alt text whose
+        file is not in the document; not those a text region or a table reads already."""
+        chosen = {region.id for region in selected}
+        read = {
+            id(resolve(document, region.location.child_indexes))
+            for region in selected
+            if isinstance(region.location, HtmlElementLocation)
+        }
+        for region in layout.regions:
+            if region.kind != "image" or not isinstance(
+                region.location, HtmlElementLocation
+            ):
+                continue
+            picture = resolve(document, region.location.child_indexes)
+            if picture is None or picture.name != "img" or not alt(picture).strip():
+                continue
+            source = str(picture.get("src") or "").strip().lower()
+            if source.startswith("data:") and not source.startswith("data:image/svg"):
+                continue
+            if not any(
+                id(element) in read or element.name == "table"
+                for element in lineage(picture)
+            ):
+                chosen.add(region.id)
+        return tuple(region for region in layout.regions if region.id in chosen)
+
     def _read_regions(
-        self, document: Any, selected: tuple[LayoutRegion, ...]
+        self,
+        document: Any,
+        selected: tuple[LayoutRegion, ...],
+        *,
+        frame: bool = False,
     ) -> TextReadResult:
         findings: list[TextReadFinding] = []
+        if frame:
+            findings.append(HtmlTextReader._note(FindingCode.OTHER_PARTS_UNREAD))
+            if not selected:
+                findings.extend(nothing_selected(self.name).findings)
         resolved: list[tuple[LayoutRegion, Any]] = []
         for region in selected:
             location = region.location
@@ -226,6 +299,8 @@ class HtmlTextReader:
                 continue
             notes: set[FindingCode] = set()
             content = element_text(element, owners - {id(element)}, notes)
+            if frame:  # Said once, for the page.
+                notes.discard(FindingCode.OTHER_PARTS_UNREAD)
             findings.extend(
                 HtmlTextReader._note(code, region) for code in sorted(notes)
             )
@@ -244,7 +319,9 @@ class HtmlTextReader:
         incomplete = any(f.code not in HtmlTextReader._INFORMATIONAL for f in findings)
         return TextReadResult(
             reader=self.name,
-            outcome=("partial" if incomplete else "success") if completed else "failed",
+            outcome=("partial" if incomplete else "success")
+            if completed or not selected
+            else "failed",
             blocks=tuple(blocks),
             findings=tuple(findings),
         )
@@ -264,6 +341,9 @@ class HtmlTextReader:
     def _note(code: FindingCode, region: LayoutRegion | None = None) -> TextReadFinding:
         messages = {
             FindingCode.HIDDEN_SKIPPED: "Elements marked hidden were not read.",
+            FindingCode.OTHER_PARTS_UNREAD: (
+                "Menus, or the page's header or footer, were not read."
+            ),
             FindingCode.UNSUPPORTED_CONTENT: (
                 "Embedded, interactive, or vector elements were not read."
             ),

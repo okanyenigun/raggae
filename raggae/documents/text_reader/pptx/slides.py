@@ -1,5 +1,6 @@
 """Read slide shape text by slide, keeping each bullet with its shape."""
 
+import asyncio
 from collections.abc import Sequence
 from io import BytesIO
 from pathlib import Path
@@ -7,18 +8,20 @@ from stat import S_ISREG
 from typing import Any
 from zipfile import BadZipFile, ZipFile
 from ..models import FindingCode, TextBlock, TextReadFinding, TextReadResult
-from ..utils.sources import as_artifact, failure, nothing_selected, select_regions
+from ..utils.sources import as_artifact, failure, nothing_selected, select_text_regions
 from ...layout_analysis.models import (
     LayoutAnalysisResult,
     LayoutRegion,
     PptxShapeLocation,
+    PptxSlideLocation,
 )
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact
 from ...shared.pptx_text import (
     A,
     P,
     body_text,
     hidden,
+    is_footer,
     resolve,
 )
 from ...shared.pptx_text import kind as shape_kind
@@ -35,8 +38,12 @@ class PptxTextReader:
     with cells joined by `` | ``. With a layout from ``PptxLayoutAnalyzer``, each
     selected shape region becomes one block. Hidden slides are read and
     reported. Charts, SmartArt, embedded objects, and layout/master text are
-    not read. Speaker notes are read only with ``notes=True``, as one block
-    after each slide's shape blocks.
+    not read, and neither are a slide's own footer, date and number; a finding
+    says so.
+
+    A slide's speaker notes are one block after its other blocks, without a
+    ``region_id``, since they are not on the slide. They are left out, and
+    reported, with ``notes=False``, and when ``region_ids`` names what to read.
     """
 
     _INFORMATIONAL = frozenset(
@@ -45,6 +52,8 @@ class PptxTextReader:
             FindingCode.HIDDEN_SLIDE,
             FindingCode.NOTES_UNREAD,
             FindingCode.INHERITED_TEXT_UNREAD,
+            FindingCode.OTHER_PARTS_UNREAD,
+            FindingCode.NOTHING_SELECTED,
             FindingCode.UNSUPPORTED_CONTENT,
         }
     )
@@ -54,10 +63,11 @@ class PptxTextReader:
         FindingCode.INHERITED_TEXT_UNREAD: (
             "Slide layouts or masters hold text, such as footers, that was not read."
         ),
+        FindingCode.OTHER_PARTS_UNREAD: "The slides' footers, dates, and numbers were not read.",
         FindingCode.UNSUPPORTED_CONTENT: "Charts, SmartArt, or embedded objects were not read.",
     }
 
-    def __init__(self, *, notes: bool = False) -> None:
+    def __init__(self, *, notes: bool = True) -> None:
         if not isinstance(notes, bool):
             raise TypeError("notes must be a bool")
         self._notes = notes
@@ -65,6 +75,18 @@ class PptxTextReader:
     @property
     def name(self) -> str:
         return "text_reader_pptx"
+
+    async def read_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TextReadResult:
+        """``read``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.read, source, layout=layout, region_ids=region_ids
+        )
 
     def read(
         self,
@@ -74,8 +96,8 @@ class PptxTextReader:
         region_ids: Sequence[str] | None = None,
     ) -> TextReadResult:
         artifact = as_artifact(source)
-        selected = select_regions(layout, region_ids)
-        if selected == ():
+        selected = select_text_regions(layout, region_ids)
+        if selected == () and region_ids is not None:
             return nothing_selected(self.name)
         try:
             if artifact.path is not None and not S_ISREG(artifact.path.stat().st_mode):
@@ -125,9 +147,18 @@ class PptxTextReader:
                 "Source could not be opened as a presentation.",
             )
         try:
-            if selected is None:
+            if layout is None or selected is None:
                 return self._read_slides(slides)
-            return self._read_regions(slides, selected)
+            mapped = (
+                {
+                    surface.location.part
+                    for surface in layout.surfaces
+                    if isinstance(surface.location, PptxSlideLocation)
+                }
+                if region_ids is None
+                else set()
+            )
+            return self._read_regions(slides, selected, mapped)
         except RecursionError:
             return self._failure(
                 FindingCode.STRUCTURE_UNSUPPORTED,
@@ -137,12 +168,13 @@ class PptxTextReader:
     def _read_slides(self, slides: list[Any]) -> TextReadResult:
         blocks: list[TextBlock] = []
         findings: list[TextReadFinding] = []
-        inherited = False
+        inherited = footers = False
         for index, slide in enumerate(slides):
             notes: set[FindingCode] = set()
             if hidden(slide):
                 notes.add(FindingCode.HIDDEN_SLIDE)
-            for text in PptxTextReader._shapes_texts(slide.shapes, frozenset(), notes):
+            own = [shape for shape in slide.shapes if not is_footer(shape)]
+            for text in PptxTextReader._shapes_texts(own, frozenset(), notes):
                 blocks.append(TextBlock(text=text, page_index=index))
             speaker = PptxTextReader._notes_text(slide)
             if speaker is not None:
@@ -154,6 +186,9 @@ class PptxTextReader:
                 PptxTextReader._note(code, page_index=index) for code in sorted(notes)
             )
             inherited = inherited or PptxTextReader._inherited_text(slide)
+            footers = footers or PptxTextReader._has_footer(slide)
+        if footers:
+            findings.append(PptxTextReader._note(FindingCode.OTHER_PARTS_UNREAD))
         if inherited:
             findings.append(PptxTextReader._note(FindingCode.INHERITED_TEXT_UNREAD))
         if not blocks:
@@ -170,8 +205,9 @@ class PptxTextReader:
         )
 
     def _read_regions(
-        self, slides: list[Any], selected: tuple[LayoutRegion, ...]
+        self, slides: list[Any], selected: tuple[LayoutRegion, ...], mapped: set[str]
     ) -> TextReadResult:
+        """The selected regions, and the speaker notes of the ``mapped`` slides, by their part."""
         by_part = {
             str(slide.part.partname).lstrip("/"): (index, slide)
             for index, slide in enumerate(slides)
@@ -201,11 +237,11 @@ class PptxTextReader:
                     )
                 )
                 continue
-            if shape_kind(shape) == "unsupported":
+            if shape_kind(shape) in ("chart", "unsupported"):
                 findings.append(
                     PptxTextReader._finding(
                         FindingCode.SELECTION_UNSUPPORTED,
-                        "Charts, SmartArt, and embedded objects are not read.",
+                        "Charts, SmartArt, and embedded objects are not read as text.",
                         region=region,
                         page_index=found[0],
                     )
@@ -258,10 +294,35 @@ class PptxTextReader:
                 blocks.append(
                     TextBlock(text=text, page_index=index, region_id=region.id)
                 )
+        whole = [found for part, found in by_part.items() if part in mapped]
+        for index, slide in whole:
+            speaker = PptxTextReader._notes_text(slide)
+            if speaker is None:
+                continue
+            if not self._notes:
+                findings.append(
+                    PptxTextReader._note(FindingCode.NOTES_UNREAD, page_index=index)
+                )
+                continue
+            completed += 1
+            if index not in hidden_reported and hidden(slide):
+                findings.append(
+                    PptxTextReader._note(FindingCode.HIDDEN_SLIDE, page_index=index)
+                )
+            blocks.append(TextBlock(text=speaker, page_index=index))
+        if whole:
+            # The notes go to the end of their slide.
+            blocks.sort(key=lambda block: block.page_index)
+        if any(PptxTextReader._has_footer(slide) for _, slide in whole):
+            findings.append(PptxTextReader._note(FindingCode.OTHER_PARTS_UNREAD))
+        if not selected and not blocks:
+            findings.extend(nothing_selected(self.name).findings)
         incomplete = any(f.code not in PptxTextReader._INFORMATIONAL for f in findings)
         return TextReadResult(
             reader=self.name,
-            outcome=("partial" if incomplete else "success") if completed else "failed",
+            outcome=("partial" if incomplete else "success")
+            if completed or not selected
+            else "failed",
             blocks=tuple(blocks),
             findings=tuple(findings),
         )
@@ -283,7 +344,7 @@ class PptxTextReader:
                 texts.extend(
                     PptxTextReader._shapes_texts(shape.shapes, excluded, notes)
                 )
-            elif kind == "unsupported":
+            elif kind in ("chart", "unsupported"):
                 notes.add(FindingCode.UNSUPPORTED_CONTENT)
             elif (
                 text := PptxTextReader._shape_text(shape, excluded, notes)
@@ -308,7 +369,7 @@ class PptxTextReader:
         if kind == "text":
             body = shape.element.find(f"{P}txBody")
             return None if body is None else body_text(body)
-        if kind == "unsupported":
+        if kind in ("chart", "unsupported"):
             notes.add(FindingCode.UNSUPPORTED_CONTENT)
         return None
 
@@ -336,6 +397,13 @@ class PptxTextReader:
             return None
         frame = slide.notes_slide.notes_text_frame
         return None if frame is None else body_text(frame._txBody)
+
+    @staticmethod
+    def _has_footer(slide: Any) -> bool:
+        return any(
+            is_footer(shape) and shape.has_text_frame and shape.text_frame.text.strip()
+            for shape in slide.shapes
+        )
 
     @staticmethod
     def _inherited_text(slide: Any) -> bool:

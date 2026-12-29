@@ -395,7 +395,7 @@ def test_unusable_selections_are_reported(reader, make_reader_pdf):
 
 @needs_tessdata
 def test_passwords_and_non_pdf_sources(reader, make_reader_pdf):
-    from raggae.documents.normalization import Artifact
+    from raggae.documents.shared.artifacts import Artifact
 
     data = make_reader_pdf((text_page("Locked page"),), password="secret")
     assert reader.read(data).findings[0].code == ("password_required")

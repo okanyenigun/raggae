@@ -1,5 +1,6 @@
 """Recover stored PDF pictures page by page with pypdf; whole pages only."""
 
+import asyncio
 from collections.abc import Sequence
 from io import BytesIO
 from pathlib import Path
@@ -12,6 +13,7 @@ from ..models import (
     ImageFindingCode,
 )
 from ..utils import (
+    extracts_whole_documents,
     failure,
     finding,
     finish,
@@ -22,7 +24,7 @@ from ..utils import (
     too_many_pixels,
 )
 from ...layout_analysis.models import LayoutAnalysisResult
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact, password_message
 
 
 class PypdfImageExtractor:
@@ -53,6 +55,19 @@ class PypdfImageExtractor:
     def name(self) -> str:
         return "image_extractor_pypdf"
 
+    async def extract_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> ImageExtractResult:
+        """``extract``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.extract, source, layout=layout, region_ids=region_ids
+        )
+
+    @extracts_whole_documents
     def extract(
         self,
         source: Path | str | bytes | Artifact,
@@ -187,7 +202,7 @@ class PypdfImageExtractor:
         return failure(
             self.name,
             ImageFindingCode.PASSWORD_REQUIRED,
-            "PDF could not be opened with the supplied password.",
+            password_message(None),
         )
 
     @staticmethod

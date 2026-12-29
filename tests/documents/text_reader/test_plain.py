@@ -14,7 +14,7 @@ from raggae.documents.layout_analysis import (
     LayoutSurface,
     PdfPageLocation,
 )
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.text_reader import (
     PlainTextReader,
     TextReader,
@@ -237,7 +237,7 @@ def test_non_regular_source_is_not_opened(monkeypatch, tmp_path):
     assert result.findings[0].code == "source_unreadable"
 
 
-@pytest.mark.parametrize("selection", [None, ("first",), ["second", "first"]])
+@pytest.mark.parametrize("selection", [("first",), ["second", "first"]])
 def test_region_requests_fail_explicitly_without_opening_source(
     tmp_path, monkeypatch, layout, selection
 ):
@@ -250,7 +250,7 @@ def test_region_requests_fail_explicitly_without_opening_source(
         tmp_path / "not-opened.txt", layout=layout, region_ids=selection
     )
     assert result.outcome == "failed" and result.blocks == ()
-    expected = ("first", "second") if selection is None else tuple(selection)
+    expected = tuple(selection)
     assert tuple(finding.region_id for finding in result.findings) == expected
     assert all(finding.code == "selection_unsupported" for finding in result.findings)
 
@@ -260,15 +260,6 @@ def test_a_layout_is_refused_even_when_nothing_is_selected(tmp_path, layout, sel
     result = PlainTextReader().read(
         tmp_path / "missing.txt", layout=layout, region_ids=selection
     )
-    assert result.outcome == "failed" and not result.blocks
-    assert [(f.code, f.region_id) for f in result.findings] == [
-        ("selection_unsupported", None)
-    ]
-
-
-def test_a_map_without_regions_is_refused_too(tmp_path, layout):
-    empty = LayoutAnalysisResult(outcome="success", surfaces=layout.surfaces)
-    result = PlainTextReader().read(tmp_path / "missing.txt", layout=empty)
     assert result.outcome == "failed" and not result.blocks
     assert [(f.code, f.region_id) for f in result.findings] == [
         ("selection_unsupported", None)

@@ -1,5 +1,5 @@
-"""Slide shape text as ``PptxTextReader`` reads it; shared by the PowerPoint text
-reader and the PowerPoint table extractor.
+"""Slide shape text as ``PptxTextReader`` reads it; shared by the PowerPoint layout
+analyzer, text reader and table extractor.
 
 Functions take python-pptx objects. Slides come in presentation order, from the
 slide list, and shapes in the order they are stored on a slide; group members
@@ -26,7 +26,7 @@ def slides(presentation: Any) -> list[Any]:
 
 
 def kind(shape: Any) -> str:
-    """group, picture, text, connector, table, or unsupported (charts, SmartArt,
+    """group, picture, text, connector, table, chart, or unsupported (SmartArt,
     embedded objects)."""
     tag = shape.element.tag
     if tag == f"{P}grpSp":
@@ -39,7 +39,28 @@ def kind(shape: Any) -> str:
         return "connector"
     if tag == f"{P}graphicFrame" and shape.has_table:
         return "table"
+    if tag == f"{P}graphicFrame" and shape.has_chart:
+        return "chart"
     return "unsupported"
+
+
+def is_video(shape: Any) -> bool:
+    """Whether the shape is a video, which is stored as the picture shown before it plays."""
+    return shape.element.tag == f"{P}pic" and bool(
+        shape.element.xpath("./p:nvPicPr/p:nvPr/a:videoFile")
+    )
+
+
+def is_footer(shape: Any) -> bool:
+    """Whether the shape is a slide's own footer, date or slide number, by its placeholder."""
+    from pptx.enum.shapes import PP_PLACEHOLDER
+
+    return shape.is_placeholder and shape.placeholder_format.type in (
+        PP_PLACEHOLDER.HEADER,
+        PP_PLACEHOLDER.FOOTER,
+        PP_PLACEHOLDER.DATE,
+        PP_PLACEHOLDER.SLIDE_NUMBER,
+    )
 
 
 def body_text(body: Any) -> str | None:

@@ -9,7 +9,7 @@ from ..models import FindingCode, TextReadResult
 from ..utils.sources import failure, read_source_text, require_encoding
 from ..utils.sources import prepare_source as _prepare_source
 from ...layout_analysis.models import LayoutAnalysisResult
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact
 from ...normalization.models import TextEncoding
 
 

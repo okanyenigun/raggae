@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 
 
 @pytest.mark.parametrize("data", [b"", b"hello", b"\xff\x00"])

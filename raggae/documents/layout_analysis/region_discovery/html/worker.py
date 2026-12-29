@@ -1,5 +1,6 @@
 """Locate HTML elements using a fixed, non-executing parser."""
 
+import asyncio
 import warnings
 from pathlib import Path
 from stat import S_ISREG
@@ -15,48 +16,63 @@ from ...models import (
     RegionKind,
 )
 from ...utils import resolve_source
-from ....normalization.artifacts import Artifact
-
-_HEADINGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
-_TEXT_BLOCKS = frozenset({"p", "pre", "li", "dt", "dd", "blockquote", "figcaption"})
-_CONTAINERS = frozenset(
-    {
-        "div",
-        "section",
-        "article",
-        "main",
-        "nav",
-        "aside",
-        "header",
-        "footer",
-        "ul",
-        "ol",
-        "dl",
-    }
-)
-_UNSUPPORTED = frozenset(
-    {
-        "svg",
-        "math",
-        "iframe",
-        "object",
-        "embed",
-        "canvas",
-        "video",
-        "audio",
-        "input",
-        "button",
-        "select",
-        "textarea",
-    }
-)
+from ....shared.artifacts import Artifact
+from ....shared.captions import is_caption
+from ....shared.html_text import is_page_frame
 
 
 class HtmlLayoutAnalyzer:
-    """Map native UTF-8 HTML structure, never CSS/browser layout or final text."""
+    """Map native UTF-8 HTML structure, never CSS/browser layout or final text.
 
-    def __init__(self, policy: HtmlLayoutPolicy | None = None) -> None:
-        self._policy = policy if policy is not None else HtmlLayoutPolicy()
+    A ``<figcaption>``, or a text that starts like a caption ("Table 1: Staff"), is
+    a ``caption`` region. Menus (``<nav>``) and the page's own ``<header>`` and
+    ``<footer>`` are no regions, unless they hold an ``<h1>`` or the page's content;
+    a header or footer inside an article or section is content.
+
+    Configure it with a ``HtmlLayoutPolicy``, or with the policy's fields as keywords
+    (``HtmlLayoutAnalyzer(max_elements=10_000)``), not both.
+    """
+
+    _HEADINGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
+    _TEXT_BLOCKS = frozenset({"p", "pre", "li", "dt", "dd", "blockquote", "figcaption"})
+    _CONTAINERS = frozenset(
+        {
+            "div",
+            "section",
+            "article",
+            "main",
+            "nav",
+            "aside",
+            "header",
+            "footer",
+            "ul",
+            "ol",
+            "dl",
+        }
+    )
+    _UNSUPPORTED = frozenset(
+        {
+            "svg",
+            "math",
+            "iframe",
+            "object",
+            "embed",
+            "canvas",
+            "video",
+            "audio",
+            "input",
+            "button",
+            "select",
+            "textarea",
+        }
+    )
+
+    def __init__(self, policy: HtmlLayoutPolicy | None = None, **settings: Any) -> None:
+        if policy is not None and settings:
+            raise TypeError(
+                "pass a HtmlLayoutPolicy or its fields as keywords, not both"
+            )
+        self._policy = policy if policy is not None else HtmlLayoutPolicy(**settings)
 
     @property
     def policy(self) -> HtmlLayoutPolicy:
@@ -65,6 +81,12 @@ class HtmlLayoutAnalyzer:
     @property
     def name(self) -> str:
         return "layout_analysis_html"
+
+    async def analyze_async(
+        self, source: Path | str | bytes | Artifact
+    ) -> LayoutAnalysisResult:
+        """``analyze``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.analyze, source)
 
     def analyze(self, source: Path | str | bytes | Artifact) -> LayoutAnalysisResult:
         source = resolve_source(source)
@@ -218,13 +240,13 @@ class HtmlLayoutAnalyzer:
                     "Conditional or inert template content was not mapped.",
                 )
                 continue
-            if tag == "style":
+            if tag == "style" or is_page_frame(node):
                 continue
             in_head = in_head or tag == "head"
             kind: RegionKind | None = None
             owns_children = text_owned
             if not in_head:
-                if tag in _UNSUPPORTED:
+                if tag in self._UNSUPPORTED:
                     kind = "unknown"
                     issue(
                         "unsupported_content",
@@ -234,7 +256,7 @@ class HtmlLayoutAnalyzer:
                     kind = "image"
                 elif tag == "table" and not in_table:
                     kind = "table"
-                elif not in_table and tag in _HEADINGS | _TEXT_BLOCKS:
+                elif not in_table and tag in self._HEADINGS | self._TEXT_BLOCKS:
                     if text_owned:
                         issue(
                             "nested_text_blocks",
@@ -243,7 +265,7 @@ class HtmlLayoutAnalyzer:
                     elif next(node.stripped_strings, None) is not None:
                         kind = (
                             "heading"
-                            if tag in _HEADINGS
+                            if tag in self._HEADINGS
                             else "caption"
                             if tag == "figcaption"
                             else "text"
@@ -252,7 +274,12 @@ class HtmlLayoutAnalyzer:
                 elif not in_table and not text_owned and direct_text(node):
                     if (
                         node.find(
-                            list(_HEADINGS | _TEXT_BLOCKS | _CONTAINERS | {"table"})
+                            list(
+                                self._HEADINGS
+                                | self._TEXT_BLOCKS
+                                | self._CONTAINERS
+                                | {"table"}
+                            )
                         )
                         is not None
                     ):
@@ -263,6 +290,10 @@ class HtmlLayoutAnalyzer:
                         )
                     else:
                         kind, owns_children = "text", True
+            if kind == "text" and is_caption(
+                " ".join(" ".join(node.stripped_strings).split())
+            ):
+                kind = "caption"
             if kind is not None:
                 regions.append(
                     LayoutRegion(
@@ -273,7 +304,7 @@ class HtmlLayoutAnalyzer:
                         native_order=len(regions),
                     )
                 )
-            if tag in _UNSUPPORTED:
+            if tag in self._UNSUPPORTED:
                 continue
             children = [child for child in node.children if isinstance(child, Tag)]
             pending.extend(

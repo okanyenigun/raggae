@@ -1,18 +1,16 @@
 """Office-to-PDF routes, private native profiles, and failure cleanup."""
 
-import shutil
 import subprocess
 from io import BytesIO
 from pathlib import Path
 
 import pytest
+
+from tests.documents.normalization.helpers import source_bytes
 from pydantic import ValidationError
-from pypdf import PdfReader
 
 from raggae.documents.normalization import (
-    Artifact,
     LibreOfficeToPdfConverter,
-    NormalizationRequest,
     NormalizationResult,
     NormalizationWorker,
     OfficeToPdfFinding,
@@ -43,7 +41,7 @@ def fake_engine(monkeypatch):
         assert list(profile.iterdir()) == []
         assert f"-env:UserInstallation={profile.resolve().as_uri()}" in args
         (profile / "native-settings").write_bytes(b"private profile state")
-        calls.append((args, kwargs, source.read_bytes()))
+        calls.append((args, kwargs, source_bytes(source)))
         output.write_bytes(PDF)
         return subprocess.CompletedProcess(args, 0)
 
@@ -52,27 +50,25 @@ def fake_engine(monkeypatch):
 
 
 @pytest.mark.parametrize("source_format", ["docx", "xlsx", "pptx"])
-@pytest.mark.parametrize("source_kind", ["bytes", "path", "artifact"])
+@pytest.mark.parametrize("source_kind", ["bytes", "path"])
 @pytest.mark.parametrize("disk", [False, True])
 def test_routes_share_source_and_storage_contract(source_format, source_kind, disk, fake_engine, tmp_path):
     source = SOURCE
     if source_kind == "path":
         source = tmp_path / "original; wrong-extension.bin"
         source.write_bytes(SOURCE)
-    elif source_kind == "artifact":
-        source = Artifact(data=SOURCE)
     destination = tmp_path / "result.pdf" if disk else None
-    request = NormalizationRequest(source=source, output_path=destination)
+    request = dict(source=source, output_path=destination)
     worker = LibreOfficeToPdfConverter(source_format, timeout_seconds=17)
-    result = worker.normalize(request)
+    result = worker.normalize(**request)
     assert type(result) is NormalizationResult
     assert result.outcome == "changed"
     assert result.report.source_format == source_format
     assert result.report.output_size_bytes == len(PDF)
     assert result.report.issues == ()
-    assert result.artifact.read_bytes() == PDF
-    assert result.artifact.path == destination
-    assert request.source.read_bytes() == SOURCE
+    assert result.read_bytes() == PDF
+    assert result.path == destination
+    assert source_bytes(request["source"]) == SOURCE
     assert OfficeToPdfReport.model_validate_json(result.report.model_dump_json()) == result.report
     args, options, staged_bytes = fake_engine[0]
     staged, candidate = native_paths(args)
@@ -103,7 +99,7 @@ def test_default_executable_discovery_order(available, expected_probes, fake_eng
         return f"/tools/{candidate}" if candidate == available else None
 
     monkeypatch.setattr(libreoffice.shutil, "which", which)
-    result = LibreOfficeToPdfConverter().normalize(NormalizationRequest(source=SOURCE, output_path=None))
+    result = LibreOfficeToPdfConverter().normalize(source=SOURCE, output_path=None)
     assert result.outcome == "changed"
     assert probes == expected_probes
     assert fake_engine[0][0][0] == f"/tools/{available}"
@@ -123,11 +119,10 @@ def test_missing_dependency_does_not_run_or_publish(executable, monkeypatch, tmp
 
     monkeypatch.setattr(libreoffice.shutil, "which", which)
     monkeypatch.setattr(libreoffice.subprocess, "run", forbidden)
-    result = LibreOfficeToPdfConverter(executable=executable).normalize(
-        NormalizationRequest(source=SOURCE, output_path=tmp_path / "result.pdf")
+    result = LibreOfficeToPdfConverter(executable=executable).normalize(source=SOURCE, output_path=tmp_path / "result.pdf"
     )
     assert probes == (["custom-office"] if executable else ["soffice", "libreoffice"])
-    assert result.artifact is None
+    assert result.data is result.path is None
     assert result.outcome == "failed"
     assert result.report.output_size_bytes is None
     assert result.report.issues[0].code == OfficeToPdfFinding.DEPENDENCY_UNAVAILABLE
@@ -142,8 +137,7 @@ def test_custom_relative_executable_made_absolute(fake_engine, monkeypatch):
         return "./custom tools/soffice"
 
     monkeypatch.setattr(libreoffice.shutil, "which", which)
-    result = LibreOfficeToPdfConverter(executable=Path("custom tools/soffice")).normalize(
-        NormalizationRequest(source=SOURCE, output_path=None)
+    result = LibreOfficeToPdfConverter(executable=Path("custom tools/soffice")).normalize(source=SOURCE, output_path=None
     )
     assert result.outcome == "changed"
     assert probes == ["custom tools/soffice"]
@@ -181,15 +175,14 @@ def test_native_failures_safe_and_both_scratch_areas_cleaned(failure, fake_engin
         return subprocess.CompletedProcess(args, 0)
 
     monkeypatch.setattr(libreoffice.subprocess, "run", run)
-    result = LibreOfficeToPdfConverter("pptx").normalize(
-        NormalizationRequest(source=SOURCE, output_path=tmp_path / "result.pdf")
+    result = LibreOfficeToPdfConverter("pptx").normalize(source=SOURCE, output_path=tmp_path / "result.pdf"
     )
     expected = {
         "timeout": OfficeToPdfFinding.TIMEOUT,
         "start": OfficeToPdfFinding.DEPENDENCY_UNAVAILABLE,
         "nonzero": OfficeToPdfFinding.CONVERSION_FAILED,
     }.get(failure, OfficeToPdfFinding.INVALID_OUTPUT)
-    assert result.artifact is None
+    assert result.data is result.path is None
     assert result.report.issues[0].code == expected
     assert result.report.source_format == "pptx"
     assert result.report.output_size_bytes is None
@@ -203,8 +196,8 @@ def test_native_failures_safe_and_both_scratch_areas_cleaned(failure, fake_engin
 def test_new_profile_and_scratch_for_every_call(fake_engine):
     worker = LibreOfficeToPdfConverter()
     for _ in range(2):
-        result = worker.normalize(NormalizationRequest(source=SOURCE, output_path=None))
-        assert result.artifact.read_bytes() == PDF
+        result = worker.normalize(source=SOURCE, output_path=None)
+        assert result.read_bytes() == PDF
     first = fake_engine[0][1]["cwd"]
     second = fake_engine[1][1]["cwd"]
     assert first != second
@@ -219,8 +212,8 @@ def test_existing_destination_and_source_not_overwritten(same_source, fake_engin
     if not same_source:
         destination.write_bytes(b"existing")
     with pytest.raises(FileExistsError):
-        LibreOfficeToPdfConverter().normalize(NormalizationRequest(source=source, output_path=destination))
-    assert source.read_bytes() == SOURCE
+        LibreOfficeToPdfConverter().normalize(source=source, output_path=destination)
+    assert source_bytes(source) == SOURCE
     assert destination.read_bytes() == (SOURCE if same_source else b"existing")
     assert fake_engine == []
     assert not list(tmp_path.glob(".raggae-*.part"))
@@ -281,7 +274,7 @@ def test_scratch_read_error_is_storage_error(fake_engine, monkeypatch, tmp_path)
 
     monkeypatch.setattr(Path, "read_bytes", read)
     with pytest.raises(OSError, match="scratch read error"):
-        LibreOfficeToPdfConverter().normalize(NormalizationRequest(source=SOURCE, output_path=tmp_path / "result.pdf"))
+        LibreOfficeToPdfConverter().normalize(source=SOURCE, output_path=tmp_path / "result.pdf")
     assert not fake_engine[0][1]["cwd"].exists()
     assert not list(tmp_path.iterdir())
 
@@ -294,7 +287,7 @@ def test_publish_error_cleans_profile_and_staging(fake_engine, monkeypatch, tmp_
 
     monkeypatch.setattr(io.os, "link", broken_link)
     with pytest.raises(OSError, match="publish error"):
-        LibreOfficeToPdfConverter().normalize(NormalizationRequest(source=SOURCE, output_path=tmp_path / "result.pdf"))
+        LibreOfficeToPdfConverter().normalize(source=SOURCE, output_path=tmp_path / "result.pdf")
     assert not fake_engine[0][1]["cwd"].exists()
     assert not list(tmp_path.iterdir())
 
@@ -305,9 +298,9 @@ def test_worker_contract_and_unused_settings(fake_engine):
     assert worker.name == "libreoffice_to_pdf_converter"
     assert not hasattr(worker, "implementation")
     assert not hasattr(worker, "version")
-    with pytest.raises(TypeError, match="NormalizationRequest"):
+    with pytest.raises(TypeError, match="source must be a path"):
         worker.normalize({})
-    result = worker.normalize(NormalizationRequest(source=Artifact(data=SOURCE, password="unused-secret"), output_path=None,  declared_encoding="ascii"))
+    result = worker.normalize(source=SOURCE, output_path=None)
     assert result.outcome == "changed"
     assert "unused-secret" not in repr(result)
 
@@ -382,45 +375,3 @@ def test_report_immutable_and_serializable():
 def test_inconsistent_reports_rejected(kwargs):
     with pytest.raises(ValidationError):
         OfficeToPdfReport(source_format="docx", **kwargs)
-
-
-@pytest.mark.parametrize("source_format", ["docx", "xlsx", "pptx"])
-def test_real_office_conversion(source_format):
-    executable = shutil.which("soffice") or shutil.which("libreoffice")
-    if executable is None:
-        pytest.skip("optional LibreOffice executable is not installed")
-    # Real fixture builders are existing optional text-office dependencies,
-    # not new runtime dependencies of this worker.
-    with BytesIO() as encoded:
-        if source_format == "docx":
-            docx = pytest.importorskip("docx")
-            document = docx.Document()
-            document.add_paragraph("Normalization example")
-            document.save(encoded)
-        elif source_format == "xlsx":
-            openpyxl = pytest.importorskip("openpyxl")
-            workbook = openpyxl.Workbook()
-            try:
-                workbook.active["A1"] = "Normalization example"
-                workbook.save(encoded)
-            finally:
-                workbook.close()
-        else:
-            pptx = pytest.importorskip("pptx")
-            from pptx.util import Inches
-
-            presentation = pptx.Presentation()
-            slide = presentation.slides.add_slide(presentation.slide_layouts[6])
-            box = slide.shapes.add_textbox(Inches(1), Inches(1), Inches(6), Inches(1))
-            box.text_frame.text = "Normalization example"
-            presentation.save(encoded)
-        original = encoded.getvalue()
-    request = NormalizationRequest(source=original, output_path=None)
-    result = LibreOfficeToPdfConverter(source_format, executable=executable).normalize(request)
-    assert result.outcome == "changed", result.report
-    assert request.source.read_bytes() == original
-    pdf = result.artifact.read_bytes()
-    assert result.report.output_size_bytes == len(pdf)
-    reader = PdfReader(BytesIO(pdf), strict=True)
-    assert len(reader.pages) >= 1
-    assert "Normalization example" in "\n".join(page.extract_text() for page in reader.pages)

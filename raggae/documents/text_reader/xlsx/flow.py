@@ -5,21 +5,30 @@ from collections.abc import Callable, Sequence
 from io import BytesIO
 from pathlib import Path
 from stat import S_ISREG
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from zipfile import BadZipFile, ZipFile
 from .book import Book, is_worksheet, sheet_blocks
-from .geometry import Box, Owned, conflicts, contains, point, range_box
-from .values import CellValues
+from ...shared.xlsx_text import (
+    Box,
+    CellValues,
+    Owned,
+    conflicts,
+    contains,
+    point,
+    range_box,
+)
 from ..models import FindingCode, TextBlock, TextReadFinding, TextReadResult
-from ..utils.sources import as_artifact, failure, nothing_selected, select_regions
+from ..utils.sources import as_artifact, failure, nothing_selected, select_text_regions
 from ...layout_analysis.models import (
     LayoutAnalysisResult,
     LayoutRegion,
     XlsxDrawingLocation,
     XlsxRangeLocation,
 )
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact
 
+if TYPE_CHECKING:
+    from ...shared.xlsx_book import XlsxBook
 
 type Render = Callable[
     [Book, str, int, Box, Owned, LayoutRegion | None],
@@ -43,7 +52,10 @@ def read_workbook(
     "left empty", in that finding's message.
     """
     artifact = as_artifact(source)
-    selected = select_regions(layout, region_ids)
+    selected = select_text_regions(layout, region_ids)
+    if selected and region_ids is None:
+        # On a sheet, a caption is a table's title: the table extractor gives it.
+        selected = tuple(region for region in selected if region.kind != "caption")
     if selected == ():
         return nothing_selected(reader)
     try:
@@ -72,8 +84,8 @@ def read_workbook(
             "Source is not a readable Office document package.",
         )
     try:
-        from openpyxl import load_workbook
-        from openpyxl.utils.exceptions import InvalidFileException
+        import openpyxl  # noqa: F401
+        from ...shared.xlsx_book import UnreadableWorkbook, XlsxBook
     except ImportError as error:
         raise ImportError(
             "Excel text reading requires: pip install 'raggae[text-office]'"
@@ -81,37 +93,19 @@ def read_workbook(
     try:
         with warnings.catch_warnings(record=True) as captured:
             warnings.simplefilter("always")
-            formulas = load_workbook(BytesIO(data), data_only=False, keep_links=False)
-            cached = (
-                load_workbook(BytesIO(data), data_only=True, keep_links=False)
-                if cell_values == "cached"
-                else None
+            book = XlsxBook(artifact, data, cell_values)
+            flow = _Flow(reader, render, missing_effect)
+            result = (
+                flow.standalone(Book(book))
+                if selected is None
+                else flow.regions(book, selected)
             )
-    except (
-        BadZipFile,
-        InvalidFileException,
-        SyntaxError,
-        ValueError,
-        KeyError,
-        TypeError,
-        AttributeError,
-        OSError,
-    ):
+    except UnreadableWorkbook:
         return failure(
             reader,
             FindingCode.DECODE_FAILED,
             "Source could not be opened as a workbook.",
         )
-    try:
-        book = Book(formulas, cached)
-        flow = _Flow(reader, render, missing_effect)
-        result = (
-            flow.standalone(book) if selected is None else flow.regions(book, selected)
-        )
-    finally:
-        formulas.close()
-        if cached is not None:
-            cached.close()
     if any(issubclass(item.category, UserWarning) for item in captured):
         result = result.model_copy(
             update={
@@ -146,8 +140,8 @@ class _Flow:
     def standalone(self, book: Book) -> TextReadResult:
         blocks: list[TextBlock] = []
         findings: list[TextReadFinding] = []
-        for index, name in enumerate(book.formulas.sheetnames):
-            sheet = book.formulas[name]
+        for index, name in enumerate(book.frame.sheetnames):
+            sheet = book.frame[name]
             if not is_worksheet(sheet):
                 findings.append(
                     finding(
@@ -158,7 +152,7 @@ class _Flow:
                 )
                 continue
             missing = 0
-            for box, cells in sheet_blocks(sheet):
+            for box, cells in sheet_blocks(sheet, book.values(name)):
                 new, gaps, notes = self.render(
                     book, name, index, box, lambda cell: cell in cells, None
                 )
@@ -181,8 +175,10 @@ class _Flow:
             findings=tuple(findings),
         )
 
-    def regions(self, book: Book, selected: tuple[LayoutRegion, ...]) -> TextReadResult:
-        names = book.formulas.sheetnames
+    def regions(
+        self, workbook: "XlsxBook", selected: tuple[LayoutRegion, ...]
+    ) -> TextReadResult:
+        names = workbook.frame.sheetnames
         findings: list[TextReadFinding] = []
         resolved: list[tuple[LayoutRegion, str, Box]] = []
         for region in selected:
@@ -215,7 +211,7 @@ class _Flow:
                         region=region,
                     )
                 )
-            elif not is_worksheet(book.formulas[location.sheet_name]):
+            elif not is_worksheet(workbook.frame[location.sheet_name]):
                 findings.append(
                     finding(
                         FindingCode.SELECTION_UNSUPPORTED,
@@ -230,6 +226,11 @@ class _Flow:
                 )
 
         rejected = conflicts(resolved)
+        wanted: dict[str, list[Box]] = {}
+        for region, name, box in resolved:
+            if region.id not in rejected:
+                wanted.setdefault(name, []).append(box)
+        book = Book(workbook, wanted)
         blocks: list[TextBlock] = []
         completed = 0
         noted: set[str] = set()
@@ -267,7 +268,7 @@ class _Flow:
             if name not in noted:
                 noted.add(name)
                 findings.extend(
-                    self._sheet_notes(book.formulas[name], index, 0, drawings=False)
+                    self._sheet_notes(book.frame[name], index, 0, drawings=False)
                 )
             findings.extend(notes)
             if missing:

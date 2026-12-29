@@ -1,5 +1,6 @@
 """Tables pdfplumber finds on PDF pages, from drawn lines or from text alignment."""
 
+import asyncio
 from bisect import bisect_left
 from collections.abc import Sequence
 from io import BytesIO
@@ -19,22 +20,22 @@ from ..utils import (
     finding,
     finish,
     nothing_selected,
+    picture_regions,
+    pictures_by_cell,
     place_spans,
     read_source,
     select_table_regions,
 )
 from ...layout_analysis.models import (
+    BoundingBox,
     LayoutAnalysisResult,
     LayoutRegion,
     LayoutSurface,
     PdfPageLocation,
 )
-from ...layout_analysis.region_discovery.pdf.geometry import (
-    contains_center,
-    displayed_crop,
-)
-from ...normalization.artifacts import Artifact
-from ...shared.pdf_geometry import unrotated_characters
+from ...shared.artifacts import Artifact, password_message
+from ...shared.pdf_geometry import assembled_text, contains_center, displayed_crop
+from ...shared.pdf_open_tables import OpenTable, open_tables
 from ...shared.sources import as_artifact
 
 if TYPE_CHECKING:
@@ -46,18 +47,21 @@ type PdfplumberStrategy = Literal["all", "lines", "text"]
 class PdfplumberTableExtractor:
     """Return the tables pdfplumber finds on PDF pages, as inferred grids.
 
-    ``strategy="lines"`` builds each grid from drawn lines and rectangle
-    edges: ``method="ruled"``. ``strategy="text"`` builds it from where the
-    words sit: ``method="aligned"``. ``strategy="all"`` does both: first the
-    ruled tables, then the aligned ones among the characters no ruled table
+    ``strategy="lines"`` finds the tables with drawn lines and rectangle
+    edges. Closed cells give the grid as drawn: ``method="ruled"``. A table
+    with horizontal lines only, one above and one below its header and at
+    least one more, gets its columns from the gaps between the words:
+    ``method="aligned"``. ``strategy="text"`` builds each grid from where the
+    words sit, also ``"aligned"``. ``strategy="all"`` does both: first the
+    tables with lines, then the others among the characters none of those
     holds, so no text is in two tables; the tables come top to bottom, each
-    with its own ``method``. All are pdfplumber's ``find_tables()`` with its
-    default settings, so a grid is a hypothesis: the lines strategy misses
-    tables drawn without borders, and the text strategy also turns ordinary
-    text into rows and cuts words at cell edges. The text strategy makes each
-    gap between text lines a row; rows with no text are dropped from
-    ``aligned`` grids, while ``ruled`` grids keep their empty rows, which were
-    drawn.
+    with its own ``method``. Except for tables with horizontal lines only, all
+    are pdfplumber's ``find_tables()`` with its default settings. A grid is a
+    hypothesis: the lines strategy misses tables with fewer lines, and the
+    text strategy also turns ordinary text into rows and cuts words at cell
+    edges. The text strategy makes each gap between text lines a row; rows
+    with no text are dropped from its grids, while ``ruled`` grids keep their
+    empty rows, which were drawn.
 
     The default (``strategy=None``) depends on the layout. With a layout it
     is ``"all"``: only the selected regions are searched, so each table
@@ -69,8 +73,9 @@ class PdfplumberTableExtractor:
     pdfplumber's order (top to bottom), with the page's zero-based
     ``page_index``. A cell that spans several of the grid's row or column
     bands gets that ``row_span`` or ``column_span``; a span that would cover
-    another cell is shortened (``span_shortened``). No cell is a header
-    (``header=False``) and no table has a caption: the PDF declares neither.
+    another cell is shortened (``span_shortened``). The PDF declares neither
+    headers nor captions: no table has a caption, and the only header cells are
+    those between the first two lines of a table with horizontal lines only.
     A cell's text is the stored characters whose centers lie in it,
     assembled as ``PdfplumberTextReader`` assembles them; no OCR. A grid with
     no text in any cell is not returned (``empty_table``); a document without
@@ -94,6 +99,9 @@ class PdfplumberTableExtractor:
     # Cell edges come from the same snapped intersections, so they match exactly;
     # the tolerance only absorbs floating-point noise.
     _EDGE_TOLERANCE = 1e-3
+    # Points around a region in which its table's border lines are looked for: the region
+    # ends on those lines, and rounding can leave one just outside it.
+    _BORDER_MARGIN = 0.5
 
     _INFORMATIONAL = frozenset(
         {
@@ -115,6 +123,18 @@ class PdfplumberTableExtractor:
     @property
     def name(self) -> str:
         return "table_extractor_pdfplumber"
+
+    async def extract_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TableExtractResult:
+        """``extract``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.extract, source, layout=layout, region_ids=region_ids
+        )
 
     def extract(
         self,
@@ -141,7 +161,9 @@ class PdfplumberTableExtractor:
                 ),
             )
         surfaces = {} if layout is None else {s.id_: s for s in layout.surfaces}
-        return self._extract_pdf(data, artifact.password, surfaces, selected)
+        return self._extract_pdf(
+            data, artifact.password, surfaces, selected, picture_regions(layout)
+        )
 
     def _extract_pdf(
         self,
@@ -149,6 +171,7 @@ class PdfplumberTableExtractor:
         password: str | None,
         surfaces: dict[str, LayoutSurface],
         selected: tuple[LayoutRegion, ...] | None,
+        drawn: tuple[LayoutRegion, ...],
     ) -> TableExtractResult:
         try:
             import pdfplumber
@@ -220,7 +243,7 @@ class PdfplumberTableExtractor:
                     return failure(
                         self.name,
                         code,
-                        "PDF could not be opened with the supplied password.",
+                        password_message(password),
                     )
                 return failure(
                     self.name,
@@ -240,7 +263,7 @@ class PdfplumberTableExtractor:
                     try:
                         page = Page(document, raw_page, page_number=number)
                         page_tables, page_findings, page_completed = self._page(
-                            page, regions, surfaces
+                            page, regions, surfaces, drawn
                         )
                     except parse_errors:
                         for region in regions if regions is not None else (None,):
@@ -288,12 +311,24 @@ class PdfplumberTableExtractor:
         page: "Page",
         regions: list[LayoutRegion] | None,
         surfaces: dict[str, LayoutSurface],
+        drawn: tuple[LayoutRegion, ...],
     ) -> tuple[list[ExtractedTable], list[TableExtractFinding], int]:
         crop, unit = displayed_crop(page)
         width, height = (crop[2] - crop[0]) * unit, (crop[3] - crop[1]) * unit
         page_index = page.page_number - 1
         findings: list[TableExtractFinding] = []
-        scopes: list[tuple[str | None, tuple[float, float, float, float]]] = []
+        scopes: list[tuple[str | None, BoundingBox]] = []
+
+        def on_page(bbox: BoundingBox) -> BoundingBox:
+            """A layout region's box, which starts at the visible area, on pdfplumber's page."""
+            left, top, right, bottom = bbox
+            return (
+                max(crop[0], crop[0] + left / unit),
+                max(crop[1], crop[1] + top / unit),
+                min(crop[2], crop[0] + right / unit),
+                min(crop[3], crop[1] + bottom / unit),
+            )
+
         if regions is None:
             scopes.append((None, crop))
         else:
@@ -315,18 +350,7 @@ class PdfplumberTableExtractor:
                         )
                     )
                     continue
-                left, top, right, bottom = region.bbox
-                scopes.append(
-                    (
-                        region.id,
-                        (
-                            max(crop[0], crop[0] + left / unit),
-                            max(crop[1], crop[1] + top / unit),
-                            min(crop[2], crop[0] + right / unit),
-                            min(crop[3], crop[1] + bottom / unit),
-                        ),
-                    )
-                )
+                scopes.append((region.id, on_page(region.bbox)))
         if not scopes:
             return [], findings, 0
 
@@ -348,6 +372,12 @@ class PdfplumberTableExtractor:
             elif owners:
                 assignments[owners[0]].append(char)
 
+        here = {region.surface_id for region in regions or ()}
+        pictures = [
+            (picture.id, on_page(picture.bbox))
+            for picture in drawn
+            if picture.surface_id in here and picture.bbox is not None
+        ]
         # The default searches regions both ways, whole pages only for lines.
         strategy = self._strategy or ("lines" if regions is None else "all")
         tables: list[ExtractedTable] = []
@@ -364,8 +394,15 @@ class PdfplumberTableExtractor:
                 )
                 continue
             completed += 1
+            margin = PdfplumberTableExtractor._BORDER_MARGIN
+            bordered = (
+                max(crop[0], area[0] - margin),
+                max(crop[1], area[1] - margin),
+                min(crop[2], area[2] + margin),
+                min(crop[3], area[3] + margin),
+            )
             found = PdfplumberTableExtractor._find(
-                page.crop(area), assignments[index], strategy
+                page.crop(area), page.crop(bordered), assignments[index], strategy
             )
             if not found and region_id is not None:
                 findings.append(
@@ -378,9 +415,16 @@ class PdfplumberTableExtractor:
                 )
             shortened = False
             for backend_table, chars, method in found:
-                cells, rows, columns, cut = PdfplumberTableExtractor._grid(
-                    backend_table.rows, chars, page.rotation
-                )
+                if isinstance(backend_table, OpenTable):
+                    cells = PdfplumberTableExtractor._open_cells(
+                        backend_table, chars, pictures
+                    )
+                    rows = len(backend_table.row_edges) - 1
+                    columns, cut = len(backend_table.column_edges) - 1, False
+                else:
+                    cells, rows, columns, cut = PdfplumberTableExtractor._grid(
+                        backend_table.rows, chars, pictures
+                    )
                 shortened = shortened or cut
                 if not any(cell.text.strip() for cell in cells):
                     findings.append(
@@ -417,32 +461,44 @@ class PdfplumberTableExtractor:
 
     @staticmethod
     def _find(
-        area: Any, chars: list[dict[str, Any]], strategy: PdfplumberStrategy
+        area: Any,
+        bordered: Any,
+        chars: list[dict[str, Any]],
+        strategy: PdfplumberStrategy,
     ) -> list[tuple[Any, list[dict[str, Any]], TableExtractMethod]]:
         """The tables found in an area, top to bottom, each with the characters
-        its cells may hold and its method.
+        its cells may hold and its method. ``bordered`` is the area with its
+        border lines, for the ruled tables.
 
         With ``strategy="all"``, the text strategy runs only on the characters
         no ruled table holds, and its tables take their text only from them.
         """
+        from pdfplumber.utils.text import extract_words
+
         found: list[tuple[Any, list[dict[str, Any]], TableExtractMethod]] = []
         if strategy in ("all", "lines"):
-            for table in area.find_tables(
+            closed = bordered.find_tables(
                 {"vertical_strategy": "lines", "horizontal_strategy": "lines"}
-            ):
-                found.append((table, chars, "ruled"))
+            )
+            open_ = open_tables(bordered.edges, extract_words(chars), closed)
+            found.extend((table, chars, "aligned") for table in open_)
+            found.extend(
+                (table, chars, "ruled")
+                for table in closed
+                if not any(contains_center(other.bbox, table.bbox) for other in open_)
+            )
         if strategy in ("all", "text"):
-            ruled = [table.bbox for table, _, _ in found]
+            drawn = [table.bbox for table, _, _ in found]
 
             def free(item: dict[str, Any]) -> bool:
                 box = PdfplumberTableExtractor._box(item)
-                return not any(contains_center(bbox, box) for bbox in ruled)
+                return not any(contains_center(bbox, box) for bbox in drawn)
 
             searched = (
                 area.filter(
                     lambda item: item.get("object_type") != "char" or free(item)
                 )
-                if ruled
+                if drawn
                 else area
             )
             rest = [char for char in chars if free(char)]
@@ -455,7 +511,9 @@ class PdfplumberTableExtractor:
 
     @staticmethod
     def _grid(
-        rows: Sequence[Any], chars: list[dict[str, Any]], rotation: int
+        rows: Sequence[Any],
+        chars: list[dict[str, Any]],
+        pictures: list[tuple[str, BoundingBox]],
     ) -> tuple[list[TableCell], int, int, bool]:
         """Cells from pdfplumber's rows, spans measured against its bands.
 
@@ -463,8 +521,6 @@ class PdfplumberTableExtractor:
         A box reaching over further bands spans them; a span stops before any
         position another cell starts at or already covers.
         """
-        from pdfplumber.utils.text import extract_text
-
         starts = {
             (r, c): box
             for r, row in enumerate(rows)
@@ -484,6 +540,7 @@ class PdfplumberTableExtractor:
                 for (r, c), box in starts.items()
             }
         )
+        images = pictures_by_cell(starts, pictures)
         cells: list[TableCell] = []
         for (r, c), box in sorted(starts.items()):
             inside = [
@@ -492,7 +549,7 @@ class PdfplumberTableExtractor:
                 if box[0] <= (char["x0"] + char["x1"]) / 2 < box[2]
                 and box[1] <= (char["top"] + char["bottom"]) / 2 < box[3]
             ]
-            text = extract_text(unrotated_characters(inside, rotation))
+            text = assembled_text(inside)
             row_span, column_span = spans[(r, c)]
             cells.append(
                 TableCell(
@@ -501,20 +558,61 @@ class PdfplumberTableExtractor:
                     row_span=row_span,
                     column_span=column_span,
                     text=text,
+                    image_region_ids=images.get((r, c), ()),
                 )
             )
         return cells, len(rows), len(lefts), shortened
 
     @staticmethod
+    def _open_cells(
+        table: OpenTable,
+        chars: list[dict[str, Any]],
+        pictures: list[tuple[str, BoundingBox]],
+    ) -> list[TableCell]:
+        """The cells of a table with horizontal lines only, each with the characters of its words."""
+        images = pictures_by_cell(
+            {
+                (cell.row, cell.column): (
+                    table.column_edges[cell.column],
+                    table.row_edges[cell.row],
+                    table.column_edges[cell.column + cell.column_span],
+                    table.row_edges[cell.row + 1],
+                )
+                for cell in table.cells
+            },
+            pictures,
+        )
+        return [
+            TableCell(
+                row=cell.row,
+                column=cell.column,
+                column_span=cell.column_span,
+                text=assembled_text(
+                    char
+                    for char in chars
+                    if any(
+                        contains_center(place, PdfplumberTableExtractor._box(char))
+                        for place in cell.places
+                    )
+                ),
+                header=cell.row < table.header_rows,
+                image_region_ids=images.get((cell.row, cell.column), ()),
+            )
+            for cell in table.cells
+        ]
+
+    @staticmethod
     def _text_rows(
         cells: list[TableCell], row_count: int
     ) -> tuple[list[TableCell], int]:
-        """The grid without its rows where no cell with text starts, renumbered.
+        """The grid without its rows where no cell with text or a picture starts, renumbered.
 
-        Cells starting in a dropped row hold no text and go with it; a cell
+        Cells starting in a dropped row hold neither and go with it; a cell
         spanning a dropped row spans one row fewer.
         """
-        kept = sorted({cell.row for cell in cells if cell.text.strip()})
+        kept = sorted(
+            {cell.row for cell in cells if cell.text.strip() or cell.image_region_ids}
+        )
         number = {row: index for index, row in enumerate(kept)}
         return [
             cell.model_copy(

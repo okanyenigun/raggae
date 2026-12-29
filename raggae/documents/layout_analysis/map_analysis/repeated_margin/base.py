@@ -2,11 +2,9 @@
 
 from pathlib import Path
 from typing import Protocol, runtime_checkable
-
-from ....normalization.artifacts import Artifact
-
-from ...models import LayoutAnalysisResult
 from .models import RepeatedMarginResult
+from ...models import LayoutAnalysisResult
+from ....shared.artifacts import Artifact
 
 
 @runtime_checkable
@@ -14,4 +12,10 @@ class RepeatedMarginDetector(Protocol):
     @property
     def name(self) -> str: ...
 
-    def detect(self, layout: LayoutAnalysisResult, source: Path | str | bytes | Artifact) -> RepeatedMarginResult: ...
+    async def detect_async(
+        self, layout: LayoutAnalysisResult, source: Path | str | bytes | Artifact
+    ) -> RepeatedMarginResult: ...
+
+    def detect(
+        self, layout: LayoutAnalysisResult, source: Path | str | bytes | Artifact
+    ) -> RepeatedMarginResult: ...

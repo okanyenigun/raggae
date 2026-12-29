@@ -3,6 +3,8 @@ extraction, and table extraction."""
 
 from typing import Any
 from PIL import Image
+from .image_pages import seek_page
+from .pdfium import PDFIUM
 from ..layout_analysis.models import ImageFrameLocation, PdfPageLocation
 
 
@@ -21,7 +23,8 @@ class PdfPages(Pages):
 
     def __init__(self, document: Any, units: list[float], dpi: float) -> None:
         self._document, self._units, self._dpi = document, units, dpi
-        self.count = len(document)
+        with PDFIUM:
+            self.count = len(document)
 
     def locate(self, location: Any) -> int | None:
         return (
@@ -32,27 +35,29 @@ class PdfPages(Pages):
         import pypdfium2 as pdfium
 
         unit = self._units[index]
-        page = self._document[index]
-        try:
-            width, height = page.get_size()
-            bitmap = page.render(
-                scale=self._dpi / 72 * unit,  # pyright: ignore[reportArgumentType]
-                draw_annots=False,
-                may_draw_forms=False,
-            )
+        with PDFIUM:
+            page = self._document[index]
             try:
-                with bitmap.to_pil() as rendered:
-                    image = rendered.convert("RGB")
+                width, height = page.get_size()
+                bitmap = page.render(
+                    scale=self._dpi / 72 * unit,  # pyright: ignore[reportArgumentType]
+                    draw_annots=False,
+                    may_draw_forms=False,
+                )
+                try:
+                    with bitmap.to_pil() as rendered:
+                        image = rendered.convert("RGB")
+                finally:
+                    bitmap.close()
+            except pdfium.PdfiumError as error:
+                raise RuntimeError("page could not be rendered") from error
             finally:
-                bitmap.close()
-        except pdfium.PdfiumError as error:
-            raise RuntimeError("page could not be rendered") from error
-        finally:
-            page.close()
+                page.close()
         return image, (width * unit, height * unit)
 
     def close(self) -> None:
-        self._document.close()
+        with PDFIUM:
+            self._document.close()
 
 
 class ImageFrames(Pages):
@@ -70,7 +75,7 @@ class ImageFrames(Pages):
         )
 
     def render(self, index: int) -> tuple[Image.Image, tuple[float, float]]:
-        self._image.seek(index)
+        seek_page(self._image, index)
         frame = self._image.convert("RGBA")
         try:
             # Composite transparency on white, as with rendered PDF paper.

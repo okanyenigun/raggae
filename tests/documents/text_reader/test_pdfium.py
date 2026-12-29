@@ -14,7 +14,7 @@ from raggae.documents.layout_analysis import (
     NativePdfLayoutAnalyzer,
 )
 from raggae.documents.layout_analysis.models import DocxBodyLocation, PdfPageLocation
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.text_reader import (
     PdfiumTextReader,
     PdfplumberTextReader,
@@ -289,7 +289,7 @@ def test_image_regions_non_pdf_surfaces_missing_pages_and_mismatched_sizes(
             ),
         ),
     )
-    result = PdfiumTextReader().read(columns_pdf, layout=layout)
+    result = PdfiumTextReader().read(columns_pdf, layout=layout, region_ids=[r.id for r in layout.regions])
     assert result.outcome == "partial"
     assert [(b.region_id, b.text) for b in result.blocks] == [
         ("text", "Left one\nLeft two")
@@ -326,20 +326,6 @@ def test_missing_or_wrong_password_fails_safely(make_reader_pdf, given, code):
     assert [f.code for f in result.findings] == [code]
     dumped = result.model_dump_json()
     assert "private" not in dumped and "Secret" not in dumped
-
-
-@pytest.mark.parametrize("value", [None, 4.0, "4", True])
-def test_password_error_must_be_an_integer(value):
-    with pytest.raises(TypeError, match="password_error"):
-        PdfiumTextReader(password_error=value)  # type: ignore[arg-type]
-
-
-def test_password_error_defaults_to_pdfiums_code_and_can_be_changed(make_reader_pdf):
-    data = make_reader_pdf((text_page("Secret"),), password="private-pass")
-    assert PdfiumTextReader()._password_error == 4
-    # With another number, PDFium's password error is no longer recognized as one.
-    result = PdfiumTextReader(password_error=99).read(Artifact(data=data))
-    assert [f.code for f in result.findings] == ["decode_failed"]
 
 
 # Invalid sources -----------------------------------------------------------

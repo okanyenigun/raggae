@@ -7,6 +7,7 @@ import zipfile
 
 from PIL import Image
 import pytest
+from pydantic import ValidationError
 
 from raggae.documents.validation import ContentTypePolicy, SignatureContentTypeDetector
 from raggae.documents.validation.checks.content_type import signature as signature_module
@@ -367,3 +368,27 @@ def test_repeated_calls_do_not_share_detection_results(file_factory):
     assert pdf.codes == text.codes == ()
     assert pdf.facts["detected_format"] == "pdf"
     assert text.facts["detected_format"] == "txt"
+
+
+def test_the_policys_fields_can_be_given_as_keywords():
+    assert SignatureContentTypeDetector(prefix_bytes=16, trust_extension_for_text=False).policy == ContentTypePolicy(
+        prefix_bytes=16, trust_extension_for_text=False
+    )
+    assert SignatureContentTypeDetector().policy == ContentTypePolicy()
+
+
+def test_a_policy_and_keywords_together_are_a_caller_error():
+    with pytest.raises(TypeError, match="not both"):
+        SignatureContentTypeDetector(ContentTypePolicy(), prefix_bytes=16)
+
+
+@pytest.mark.parametrize("settings,message", [
+    ({"prefix_byte": 16}, "Extra inputs are not permitted"),
+    ({"prefix_bytes": 8}, "greater than or equal to 16"),
+])
+def test_unknown_or_invalid_keywords_are_rejected(settings, message):
+    with pytest.raises(ValidationError, match=message):
+        SignatureContentTypeDetector(**settings)
+    with pytest.raises(ValidationError, match=message):
+        ContentTypePolicy(**settings)
+

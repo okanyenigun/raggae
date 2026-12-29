@@ -5,16 +5,16 @@ import csv
 from io import BytesIO, StringIO
 
 import pytest
+
+from tests.documents.normalization.helpers import source_bytes
 from pydantic import ValidationError
 
 from raggae.documents.normalization import (
-    Artifact,
     CsvFormulaFinding,
     CsvFormulaIssue,
     NormalizationWorker,
     CsvFormulaReport,
     CsvFormulaSanitizer,
-    NormalizationRequest,
     NormalizationResult,
     StrictTextEncodingNormalizer,
 )
@@ -31,7 +31,7 @@ def decode_rows(data):
         return list(csv.reader(source))
 
 
-@pytest.mark.parametrize("source_kind", ["bytes", "path", "artifact"])
+@pytest.mark.parametrize("source_kind", ["bytes", "path"])
 @pytest.mark.parametrize("disk", [False, True])
 def test_all_formula_prefixes_and_preserved_ordinary_cells(source_kind, disk, tmp_path):
     rows = [
@@ -47,21 +47,19 @@ def test_all_formula_prefixes_and_preserved_ordinary_cells(source_kind, disk, tm
         path = tmp_path / "source.bin"
         path.write_bytes(original)
         source = path
-    elif source_kind == "artifact":
-        source = Artifact(data=original)
     destination = tmp_path / "clean.csv" if disk else None
-    request = NormalizationRequest(source=source, output_path=destination)
-    result = CsvFormulaSanitizer().normalize(request)
+    request = dict(source=source, output_path=destination)
+    result = CsvFormulaSanitizer().normalize(**request)
     assert type(result) is NormalizationResult
     assert result.outcome == "changed"
     assert result.report.changed_cells == 4
     assert result.report.issues == ()
-    assert request.source.read_bytes() == original
-    assert result.artifact.path == destination
+    assert source_bytes(request["source"]) == original
+    assert result.path == destination
     expected = [row[:] for row in rows]
     expected[1][1] = "'" + expected[1][1]
     expected[2] = ["'" + cell for cell in expected[2]]
-    assert decode_rows(result.artifact.read_bytes()) == expected
+    assert decode_rows(result.read_bytes()) == expected
     assert "example.invalid" not in result.report.model_dump_json()
     assert not list(tmp_path.glob(".raggae-*.part"))
     assert CsvFormulaReport.model_validate_json(result.report.model_dump_json()) == result.report
@@ -72,10 +70,10 @@ def test_all_formula_prefixes_and_preserved_ordinary_cells(source_kind, disk, tm
     "=", "+", "-", "@", "+NaN", "-Infinity", "+1_000", "-12 trailing",
 ])
 def test_formula_like_cells_prefixed(cell):
-    result = CsvFormulaSanitizer().normalize(NormalizationRequest(source=encode_rows([[cell]]), output_path=None))
+    result = CsvFormulaSanitizer().normalize(source=encode_rows([[cell]]), output_path=None)
     assert result.outcome == "changed"
     assert result.report.changed_cells == 1
-    assert decode_rows(result.artifact.data) == [["'" + cell]]
+    assert decode_rows(result.data) == [["'" + cell]]
 
 
 @pytest.mark.parametrize("cell", [
@@ -83,84 +81,78 @@ def test_formula_like_cells_prefixed(cell):
     "-1.2e+3", "+2E-4", "", "123", "text", "'=1+1",
 ])
 def test_ordinary_values_and_signed_numbers_are_exact_noops(cell, tmp_path):
-    original = Artifact(data=encode_rows([[cell]]))
-    result = CsvFormulaSanitizer().normalize(NormalizationRequest(source=original, output_path=tmp_path / "unused.csv"))
+    original = encode_rows([[cell]])
+    result = CsvFormulaSanitizer().normalize(source=original, output_path=tmp_path / "unused.csv")
     assert result.outcome == "no_change"
     assert result.report.changed_cells == 0
-    assert result.artifact is original
+    assert result.data is original
     assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("data", [b"", b"\r\n", b"name,value\r\nAlice,12\r\n", codecs.BOM_UTF8 + b"plain,12\r\n"])
 def test_original_bytes_preserved_when_no_cell_changes(data):
-    result = CsvFormulaSanitizer().normalize(NormalizationRequest(source=data, output_path=None))
+    result = CsvFormulaSanitizer().normalize(source=data, output_path=None)
     assert result.outcome == "no_change"
-    assert result.artifact.data == data
+    assert result.data == data
 
 
 def test_utf8_bom_does_not_hide_first_cell_formula():
     data = codecs.BOM_UTF8 + b"=1+1,ordinary\r\n"
-    result = CsvFormulaSanitizer().normalize(NormalizationRequest(source=data, output_path=None))
+    result = CsvFormulaSanitizer().normalize(source=data, output_path=None)
     assert result.report.changed_cells == 1
-    assert result.artifact.data == codecs.BOM_UTF8 + b"'=1+1,ordinary\n"
+    assert result.data == codecs.BOM_UTF8 + b"'=1+1,ordinary\n"
 
 
 def test_blank_rows_unequal_row_lengths_and_final_newline():
     original = b"a,b\r\n\r\n=1\r\nx,y,z"
-    result = CsvFormulaSanitizer().normalize(NormalizationRequest(source=original, output_path=None))
-    assert decode_rows(result.artifact.data) == [["a", "b"], [], ["'=1"], ["x", "y", "z"]]
-    assert result.artifact.data == b"a,b\n\n'=1\nx,y,z\n"
+    result = CsvFormulaSanitizer().normalize(source=original, output_path=None)
+    assert decode_rows(result.data) == [["a", "b"], [], ["'=1"], ["x", "y", "z"]]
+    assert result.data == b"a,b\n\n'=1\nx,y,z\n"
 
 
 def test_header_cells_are_not_exempt_and_already_escaped_cells_stay_escaped():
-    result = CsvFormulaSanitizer().normalize(NormalizationRequest(
-        source=encode_rows([["=header", "'=escaped"], ["=body", "ordinary"]]), output_path=None,
-    ))
+    result = CsvFormulaSanitizer().normalize(source=encode_rows([["=header", "'=escaped"], ["=body", "ordinary"]]), output_path=None)
     assert result.report.changed_cells == 2
-    assert decode_rows(result.artifact.data) == [["'=header", "'=escaped"], ["'=body", "ordinary"]]
+    assert decode_rows(result.data) == [["'=header", "'=escaped"], ["'=body", "ordinary"]]
 
 
 def test_formula_characters_inside_cell_not_changed():
     source = encode_rows([["ordinary =1+1", "person@example.invalid", "a-b"]])
-    result = CsvFormulaSanitizer().normalize(NormalizationRequest(source=source, output_path=None))
+    result = CsvFormulaSanitizer().normalize(source=source, output_path=None)
     assert result.outcome == "no_change"
-    assert result.artifact.data == source
+    assert result.data == source
 
 
 def test_whitespace_not_trimmed_and_dialect_not_guessed():
     # These limitations are explicit: first-character matching, comma dialect only.
     source = b"name;=formula\n name, =formula\n"
-    result = CsvFormulaSanitizer().normalize(NormalizationRequest(source=source, output_path=None))
+    result = CsvFormulaSanitizer().normalize(source=source, output_path=None)
     assert result.outcome == "no_change"
-    assert result.artifact.data == source
+    assert result.data == source
 
 
 @pytest.mark.parametrize("data", [b"\xff", b"name,caf\xe9\n", b"=1+1,\xc3", b'"unclosed', b'a,"unclosed', b'"value"junk,next'])
 def test_invalid_utf8_or_malformed_quoting_failed(data, tmp_path):
-    result = CsvFormulaSanitizer().normalize(NormalizationRequest(source=data, output_path=tmp_path / "output.csv"))
+    result = CsvFormulaSanitizer().normalize(source=data, output_path=tmp_path / "output.csv")
     assert result.outcome == "failed"
-    assert result.artifact is None
+    assert result.data is result.path is None
     assert result.report.changed_cells == 0
     assert result.report.issues[0].code == CsvFormulaFinding.DECODE_FAILED
     assert not list(tmp_path.iterdir())
 
 
 def test_legacy_encoding_can_be_prepared_by_text_worker():
-    prepared = StrictTextEncodingNormalizer().normalize(NormalizationRequest(
-        source=b"caf\xe9,=1+1\n", output_path=None, declared_encoding="cp1252",
-    ))
-    result = CsvFormulaSanitizer().normalize(NormalizationRequest(source=prepared.artifact, output_path=None))
-    assert decode_rows(result.artifact.data) == [["café", "'=1+1"]]
+    prepared = StrictTextEncodingNormalizer().normalize(source=b"caf\xe9,=1+1\n", output_path=None, declared_encoding="cp1252")
+    result = CsvFormulaSanitizer().normalize(source=prepared.data, output_path=None)
+    assert decode_rows(result.data) == [["café", "'=1+1"]]
 
 
 def test_idempotent_and_shared_settings_ignored():
     worker = CsvFormulaSanitizer()
-    first = worker.normalize(NormalizationRequest(
-        source=Artifact(data=b"name,=1+1\n", password="unused-secret"), output_path=None, declared_encoding="ascii",
-    ))
-    second = worker.normalize(NormalizationRequest(source=first.artifact, output_path=None))
+    first = worker.normalize(source=b"name,=1+1\n", output_path=None)
+    second = worker.normalize(source=first.data, output_path=None)
     assert second.outcome == "no_change"
-    assert second.artifact is first.artifact
+    assert second.data is first.data
     assert "unused-secret" not in repr(first)
 
 
@@ -169,8 +161,8 @@ def test_encoder_failure_cleans_output(monkeypatch, tmp_path):
         raise csv.Error("private encoder diagnostics")
 
     monkeypatch.setattr(csv, "writer", broken_writer)
-    result = CsvFormulaSanitizer().normalize(NormalizationRequest(source=b"=1+1\n", output_path=tmp_path / "output.csv"))
-    assert result.artifact is None
+    result = CsvFormulaSanitizer().normalize(source=b"=1+1\n", output_path=tmp_path / "output.csv")
+    assert result.data is result.path is None
     assert result.report.issues[0].code == CsvFormulaFinding.ENCODE_FAILED
     assert "private" not in result.report.model_dump_json()
     assert not list(tmp_path.iterdir())
@@ -194,7 +186,7 @@ def test_partial_output_failure_propagates_and_is_cleaned(monkeypatch, tmp_path)
 
     monkeypatch.setattr(worker, "_transform", wrapped)
     with pytest.raises(OSError) as caught:
-        worker.normalize(NormalizationRequest(source=b"=1+1\n", output_path=tmp_path / "output.csv"))
+        worker.normalize(source=b"=1+1\n", output_path=tmp_path / "output.csv")
     assert caught.value is error
     assert not list(tmp_path.iterdir())
 
@@ -226,7 +218,7 @@ def test_existing_destination_not_overwritten(tmp_path):
     original = b"=1+1\n"
     path.write_bytes(original)
     with pytest.raises(FileExistsError):
-        CsvFormulaSanitizer().normalize(NormalizationRequest(source=path, output_path=path))
+        CsvFormulaSanitizer().normalize(source=path, output_path=path)
     assert path.read_bytes() == original
 
 
@@ -236,7 +228,7 @@ def test_worker_contract():
     assert worker.name == "normalization_csv_formula"
     assert not hasattr(worker, "implementation")
     assert not hasattr(worker, "version")
-    with pytest.raises(TypeError, match="NormalizationRequest"):
+    with pytest.raises(TypeError, match="source must be a path"):
         worker.normalize({})
 
 

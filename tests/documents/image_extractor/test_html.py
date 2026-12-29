@@ -20,7 +20,7 @@ from raggae.documents.layout_analysis import (
     LayoutSurface,
 )
 from raggae.documents.layout_analysis.region_discovery.html import HtmlLayoutAnalyzer
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from tests.documents.image_extractor.conftest import make_layout
 
 

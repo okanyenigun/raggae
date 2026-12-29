@@ -90,6 +90,7 @@ def test_models_do_not_require_a_layout_or_store_source_bytes():
         "page_index",
         "region_id",
         "content_format",
+        "sheet_name",
         "method",
     }
 

@@ -13,7 +13,7 @@ from raggae.documents.image_extractor import (
     MarkdownImageExtractor,
 )
 from raggae.documents.image_extractor.utils import describe
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from tests.documents.image_extractor.conftest import make_layout
 
 
@@ -213,18 +213,15 @@ def test_missing_file(tmp_path):
     assert codes(result) == [("source_unreadable", None)]
 
 
-def test_layouts_are_refused_without_opening_the_file(tmp_path):
+def test_regions_of_another_format_are_refused_and_an_empty_selection_opens_nothing(tmp_path):
     layout = make_layout(("photo", 1, "image", (0, 0, 10, 10)))
-    missing = tmp_path / "missing.md"
-    result = MarkdownImageExtractor().extract(missing, layout=layout)
-    assert result.outcome == "failed"
+    result = extract(f"![Pump]({data_url(PNG)})", layout=layout)
+    assert result.outcome == "failed" and not result.images
     assert [(f.code, f.region_id) for f in result.findings] == [
         ("selection_unsupported", "photo")
     ]
-    empty = MarkdownImageExtractor().extract(missing, layout=layout, region_ids=[])
-    assert [(f.code, f.region_id) for f in empty.findings] == [
-        ("selection_unsupported", None)
-    ]
+    empty = MarkdownImageExtractor().extract(tmp_path / "missing.md", layout=layout, region_ids=[])
+    assert empty.outcome == "success" and codes(empty) == [("nothing_selected", None)]
 
 
 def test_missing_markdown_it_names_the_extra(monkeypatch):

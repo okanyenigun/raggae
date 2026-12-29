@@ -14,8 +14,8 @@ from raggae.documents.normalization import (
     NormalizationStepReport,
     TextEncodingReport,
 )
-from raggae.documents.normalization.coordinator import DocumentNormalizer as Coordinator
-from raggae.documents.normalization.report import (
+from raggae.documents.normalization.coordinators import DocumentNormalizer as Coordinator
+from raggae.documents.normalization.models import (
     DocumentNormalizationReport as ChainReport,
     NormalizationStepReport as StepReport,
 )

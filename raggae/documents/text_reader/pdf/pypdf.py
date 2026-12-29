@@ -1,14 +1,16 @@
 """Read stored PDF text page by page with pypdf; whole pages only."""
 
+import asyncio
 from collections.abc import Sequence
 from io import BytesIO
 from pathlib import Path
 from stat import S_ISREG
 from typing import Any, Literal
+from ..utils.sources import reads_whole_documents
 from ..utils.sources import failure, prepare_source
 from ..models import FindingCode, TextBlock, TextReadFinding, TextReadResult
 from ...layout_analysis.models import LayoutAnalysisResult
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact, password_message
 
 
 type PypdfMode = Literal["plain", "layout"]
@@ -38,6 +40,19 @@ class PypdfTextReader:
     def name(self) -> str:
         return "text_reader_pypdf"
 
+    async def read_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TextReadResult:
+        """``read``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.read, source, layout=layout, region_ids=region_ids
+        )
+
+    @reads_whole_documents
     def read(
         self,
         source: Path | str | bytes | Artifact,
@@ -163,7 +178,7 @@ class PypdfTextReader:
     def _password_required(self) -> TextReadResult:
         return self._failure(
             FindingCode.PASSWORD_REQUIRED,
-            "PDF could not be opened with the supplied password.",
+            password_message(None),
         )
 
     def _failure(self, code: FindingCode, message: str) -> TextReadResult:

@@ -12,7 +12,7 @@ from raggae.documents.image_extractor import (
     ImageExtractResult,
     PyMuPdfImageExtractor,
 )
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from tests.documents.image_extractor.conftest import INLINE, draw, make_layout
 
 

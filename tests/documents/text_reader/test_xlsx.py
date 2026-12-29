@@ -29,7 +29,7 @@ from raggae.documents.layout_analysis.models import (
     XlsxSheetLocation,
 )
 from raggae.documents.layout_analysis.region_discovery.xlsx import XlsxLayoutAnalyzer
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.text_reader import TextReader, TextReadResult, XlsxTextReader
 
 
@@ -343,17 +343,15 @@ def test_repeated_wording_is_not_deduplicated():
 def test_backend_warnings_are_reported(monkeypatch):
     import warnings
 
-    import openpyxl
+    from openpyxl.reader.excel import ExcelReader
 
-    real = openpyxl.load_workbook
+    real = ExcelReader.read
 
-    def warn_then_load(*args, **kwargs):
+    def warn_then_read(reader):
         warnings.warn("Data Validation extension is not supported", UserWarning)
-        return real(*args, **kwargs)
+        return real(reader)
 
-    import raggae.documents.text_reader.xlsx.text  # noqa: F401
-
-    monkeypatch.setattr(openpyxl, "load_workbook", warn_then_load)
+    monkeypatch.setattr(ExcelReader, "read", warn_then_read)
     result = read(book([["x"]]))
     assert result.outcome == "success" and texts(result) == ["x"]
     assert codes(result) == ["backend_coverage"]
@@ -462,7 +460,7 @@ def test_layout_ranges_from_the_sheet_analyzer_are_read(report):
 
 def test_selecting_all_regions_matches_standalone_text(report):
     data, layout = report
-    result = XlsxTextReader().read(data, layout=layout)
+    result = XlsxTextReader().read(data, layout=layout, region_ids=[r.id for r in layout.regions])
     assert result.outcome == "partial"  # The image region is rejected explicitly.
     assert sorted(texts(result)) == sorted(texts(XlsxTextReader().read(data)))
     image = next(r for r in layout.regions if r.kind == "image")

@@ -2,23 +2,23 @@
 
 import os
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 from pydantic import BaseModel, ConfigDict
 
 from raggae.documents.normalization import (
-    Artifact,
     DocumentNormalizationReport,
     DocumentNormalizer,
     HtmlActiveContentSanitizer,
     HtmlMetadataSanitizer,
-    NormalizationRequest,
     NormalizationResult,
     StrictTextEncodingNormalizer,
 )
-from raggae.documents.normalization import coordinator
+from raggae.documents.shared.artifacts import Artifact
+from raggae.documents.normalization.coordinators import normalizer as coordinator
 
 
 class WorkerReport(BaseModel):
@@ -26,6 +26,15 @@ class WorkerReport(BaseModel):
 
     outcome: Literal["changed", "no_change", "failed"]
     label: str
+
+
+@dataclass(frozen=True)
+class Call:
+    """One call a RecordingWorker received: the document and the keywords."""
+
+    source: Path | bytes
+    output_path: Path | None
+    options: dict[str, Any]
 
 
 class RecordingWorker:
@@ -37,7 +46,7 @@ class RecordingWorker:
         outcome: Literal["changed", "no_change", "failed"] = "changed",
         *,
         suffix: bytes = b"!",
-        before: Callable[[NormalizationRequest], None] | None = None,
+        before: Callable[[Call], None] | None = None,
         error: Exception | None = None,
     ) -> None:
         self.name = name
@@ -45,32 +54,43 @@ class RecordingWorker:
         self.suffix = suffix
         self.before = before
         self.error = error
-        self.requests: list[NormalizationRequest] = []
+        self.calls: list[Call] = []
         self.results: list[NormalizationResult[WorkerReport]] = []
 
-    def normalize(
-        self, request: NormalizationRequest
+    async def normalize_async(
+        self, source: Path | str | bytes, *, output_path: Path | str | None = None, **options: Any
     ) -> NormalizationResult[WorkerReport]:
-        self.requests.append(request)
+        return self.normalize(source, output_path=output_path, **options)
+
+    def normalize(
+        self, source: Path | str | bytes, *, output_path: Path | str | None = None, **options: Any
+    ) -> NormalizationResult[WorkerReport]:
+        source = source if isinstance(source, bytes) else Path(source)
+        output_path = None if output_path is None else Path(output_path)
+        call = Call(source, output_path, options)
+        self.calls.append(call)
         if self.before is not None:
-            self.before(request)
+            self.before(call)
         if self.error is not None:
             raise self.error
+        report = WorkerReport(outcome=self.outcome, label=self.name)
         if self.outcome == "failed":
-            artifact = None
+            result = NormalizationResult(report=report)
         elif self.outcome == "no_change":
-            artifact = request.source
+            document = {"path": source} if isinstance(source, Path) else {"data": source}
+            result = NormalizationResult(report=report, **document)
         else:
-            artifact = Artifact(data=request.source.read_bytes() + self.suffix)
-        result = NormalizationResult(
-            artifact=artifact,
-            report=WorkerReport(outcome=self.outcome, label=self.name),
-        )
+            data = (source.read_bytes() if isinstance(source, Path) else source) + self.suffix
+            if output_path is not None:
+                output_path.write_bytes(data)
+                result = NormalizationResult(report=report, path=output_path)
+            else:
+                result = NormalizationResult(report=report, data=data)
         self.results.append(result)
         return result
 
 
-@pytest.mark.parametrize("source_kind", ["bytes", "path", "str", "artifact"])
+@pytest.mark.parametrize("source_kind", ["bytes", "path", "str"])
 @pytest.mark.parametrize("to_disk", [False, True])
 def test_sources_and_cumulative_changes(source_kind, to_disk, tmp_path):
     original = tmp_path / "original.bin"
@@ -79,23 +99,22 @@ def test_sources_and_cumulative_changes(source_kind, to_disk, tmp_path):
         "bytes": b"original",
         "path": original,
         "str": str(original),
-        "artifact": Artifact(data=b"original"),
     }
     destination = tmp_path / "normalized.bin" if to_disk else None
-    request = NormalizationRequest(source=sources[source_kind], output_path=destination)
+    request = dict(source=sources[source_kind], output_path=destination)
     first = RecordingWorker("first", suffix=b"-first")
     last = RecordingWorker("last", suffix=b"-last")
 
-    result = DocumentNormalizer(workers=(first, last)).normalize(request)
+    result = DocumentNormalizer(workers=(first, last)).normalize(**request)
 
     assert result.outcome == "changed"
     assert isinstance(result.report, DocumentNormalizationReport)
-    assert result.artifact is not None
-    assert result.artifact.read_bytes() == b"original-first-last"
-    assert result.artifact.path == destination
+    assert result.outcome != "failed"
+    assert result.read_bytes() == b"original-first-last"
+    assert result.path == destination
     assert original.read_bytes() == b"original"
-    assert first.requests[0].source is request.source
-    assert last.requests[0].source is first.results[0].artifact
+    assert first.calls[0].source == (b"original" if source_kind == "bytes" else original)
+    assert last.calls[0].source is first.results[0].data
     assert [step.worker for step in result.report.steps] == ["first", "last"]
     assert result.report.steps[0].report is first.results[0].report
     assert result.report.steps[1].report is last.results[0].report
@@ -105,34 +124,20 @@ def test_sources_and_cumulative_changes(source_kind, to_disk, tmp_path):
 def test_intermediate_requests_preserve_settings_without_exposing_destination(tmp_path):
     destination = tmp_path / "final.bin"
 
-    def check_request(request):
-        assert request.output_path is None
-        assert request.declared_encoding == "cp1252"
-        assert request.target_encoding == "utf-16"
-        expected = "secret" if request.source.data == b"original" else None
-        assert request.source.password == expected
+    def check_request(call):
+        # A custom worker gets the document and no destination of its own; the password and
+        # encodings go only to the workers that take them.
+        assert call.output_path is None
+        assert call.options == {}
         assert not destination.exists()
         assert not list(tmp_path.glob(".raggae-*.part"))
 
     first = RecordingWorker("first", before=check_request)
     second = RecordingWorker("second", before=check_request)
-    request = NormalizationRequest(
-        source=Artifact(data=b"original", password="secret"),
-        output_path=destination,
-        declared_encoding="cp1252",
-        target_encoding="utf-16",
+    request = dict(source=b"original", password="secret", output_path=destination, declared_encoding="cp1252", target_encoding="utf-16")
+    result = DocumentNormalizer(workers=(first, second)).normalize(**request)
 
-    )
-    result = DocumentNormalizer(workers=(first, second)).normalize(request)
-
-    assert first.requests[0] is not request
-    assert second.requests[0] is not request
-    assert first.requests[0] is not second.requests[0]
-    assert request.source.data == b"original"
-    assert request.output_path == destination
-    assert request.declared_encoding == "cp1252"
-    assert request.target_encoding == "utf-16"
-    assert request.source.password == "secret"
+    assert first.calls[0].source == b"original" and second.calls[0].source == b"original!"
     assert destination.read_bytes() == b"original!!"
     assert "secret" not in result.report.model_dump_json()
 
@@ -146,16 +151,16 @@ def test_intermediate_requests_preserve_settings_without_exposing_destination(tm
 def test_any_change_counts_even_when_last_worker_makes_no_change(outcomes, to_disk, tmp_path):
     workers = tuple(RecordingWorker(str(index), outcome) for index, outcome in enumerate(outcomes))
     destination = tmp_path / "final.bin" if to_disk else None
-    request = NormalizationRequest(source=b"original", output_path=destination)
+    request = dict(source=b"original", output_path=destination)
 
-    result = DocumentNormalizer(workers=workers).normalize(request)
+    result = DocumentNormalizer(workers=workers).normalize(**request)
 
     assert result.outcome == "changed"
-    assert result.artifact is not None
-    assert result.artifact.read_bytes() == b"original" + b"!" * outcomes.count("changed")
+    assert result.outcome != "failed"
+    assert result.read_bytes() == b"original" + b"!" * outcomes.count("changed")
     assert [step.report.outcome for step in result.report.steps] == list(outcomes)
     if not to_disk:
-        assert result.artifact is workers[-1].results[0].artifact
+        assert result.data == workers[-1].results[-1].read_bytes()
 
 
 @pytest.mark.parametrize("worker_count", [0, 1, 3])
@@ -173,12 +178,12 @@ def test_no_change_returns_original_and_does_not_touch_destination(worker_count,
         "source": original,
     }
     workers = tuple(RecordingWorker(str(index), "no_change") for index in range(worker_count))
-    request = NormalizationRequest(source=original, output_path=destinations[destination_kind])
+    request = dict(source=original, output_path=destinations[destination_kind])
 
-    result = DocumentNormalizer(workers=workers).normalize(request)
+    result = DocumentNormalizer(workers=workers).normalize(**request)
 
     assert result.outcome == "no_change"
-    assert result.artifact is request.source
+    assert result.path == request["source"] and result.data is None
     assert len(result.report.steps) == worker_count
     assert original.read_bytes() == b"original"
     assert existing.read_bytes() == b"leave me alone"
@@ -188,9 +193,9 @@ def test_no_change_returns_original_and_does_not_touch_destination(worker_count,
 
 
 def test_empty_chain_does_not_read_source(tmp_path):
-    request = NormalizationRequest(source=tmp_path / "absent.bin", output_path=None)
-    result = DocumentNormalizer(workers=()).normalize(request)
-    assert result.artifact is request.source
+    request = dict(source=tmp_path / "absent.bin", output_path=None)
+    result = DocumentNormalizer(workers=()).normalize(**request)
+    assert result.path == request["source"]
     assert result.outcome == "no_change"
     assert result.report.steps == ()
 
@@ -206,17 +211,15 @@ def test_failure_stops_chain_and_discards_partial_artifact(failure_index, to_dis
         for index in range(3)
     )
 
-    result = DocumentNormalizer(workers=workers).normalize(
-        NormalizationRequest(source=original, output_path=destination)
-    )
+    result = DocumentNormalizer(workers=workers).normalize(source=original, output_path=destination)
 
     assert result.outcome == "failed"
-    assert result.artifact is None
+    assert result.data is result.path is None
     assert [step.worker for step in result.report.steps] == [str(index) for index in range(failure_index + 1)]
     assert result.report.steps[-1].report is workers[failure_index].results[0].report
     assert result.report.steps[-1].report.outcome == "failed"
-    assert all(len(worker.requests) == 1 for worker in workers[:failure_index + 1])
-    assert all(not worker.requests for worker in workers[failure_index + 1:])
+    assert all(len(worker.calls) == 1 for worker in workers[:failure_index + 1])
+    assert all(not worker.calls for worker in workers[failure_index + 1:])
     assert original.read_bytes() == b"original"
     assert not (tmp_path / "final.bin").exists()
     assert not list(tmp_path.glob(".raggae-*.part"))
@@ -231,37 +234,33 @@ def test_worker_exceptions_propagate_unchanged_and_halt(error_type, tmp_path):
     destination = tmp_path / "final.bin"
 
     with pytest.raises(error_type) as caught:
-        DocumentNormalizer(workers=(first, failing, last)).normalize(
-            NormalizationRequest(source=b"original", output_path=destination)
-        )
+        DocumentNormalizer(workers=(first, failing, last)).normalize(source=b"original", output_path=destination)
 
     assert caught.value is error
-    assert not last.requests
+    assert not last.calls
     assert not destination.exists()
     assert not list(tmp_path.glob(".raggae-*.part"))
 
 
 def test_duplicate_worker_names_and_repeated_instance_are_not_collapsed():
     worker = RecordingWorker("same", suffix=b"+")
-    result = DocumentNormalizer(workers=(worker, worker)).normalize(
-        NormalizationRequest(source=b"original", output_path=None)
-    )
-    assert result.artifact is not None
-    assert result.artifact.data == b"original++"
+    result = DocumentNormalizer(workers=(worker, worker)).normalize(source=b"original", output_path=None)
+    assert result.outcome != "failed"
+    assert result.data == b"original++"
     assert [step.worker for step in result.report.steps] == ["same", "same"]
-    assert len(worker.requests) == 2
-    assert worker.requests[1].source is worker.results[0].artifact
+    assert len(worker.calls) == 2
+    assert worker.calls[1].source is worker.results[0].data
 
 
 def test_chain_state_does_not_leak_between_calls():
     worker = RecordingWorker("change")
     normalizer = DocumentNormalizer(workers=(worker,))
-    first = normalizer.normalize(NormalizationRequest(source=b"first", output_path=None))
-    second = normalizer.normalize(NormalizationRequest(source=b"second", output_path=None))
-    assert first.artifact is not None and first.artifact.data == b"first!"
-    assert second.artifact is not None and second.artifact.data == b"second!"
+    first = normalizer.normalize(source=b"first", output_path=None)
+    second = normalizer.normalize(source=b"second", output_path=None)
+    assert first.outcome != "failed" and first.data == b"first!"
+    assert second.outcome != "failed" and second.data == b"second!"
     assert len(first.report.steps) == len(second.report.steps) == 1
-    assert worker.requests[1].source.data == b"second"
+    assert worker.calls[1].source == b"second"
 
 
 @pytest.mark.parametrize("destination_kind", ["existing", "source", "dangling_symlink"])
@@ -275,9 +274,7 @@ def test_changed_chain_cannot_overwrite_destination(destination_kind, tmp_path):
         destination.symlink_to(tmp_path / "absent.bin")
 
     with pytest.raises(FileExistsError):
-        DocumentNormalizer(workers=(RecordingWorker(),)).normalize(
-            NormalizationRequest(source=original, output_path=destination)
-        )
+        DocumentNormalizer(workers=(RecordingWorker(),)).normalize(source=original, output_path=destination)
 
     assert original.read_bytes() == b"original"
     if destination_kind == "existing":
@@ -291,20 +288,16 @@ def test_changed_chain_cannot_overwrite_destination(destination_kind, tmp_path):
 def test_missing_destination_parent_is_not_created(tmp_path):
     destination = tmp_path / "missing" / "final.bin"
     with pytest.raises(FileNotFoundError):
-        DocumentNormalizer(workers=(RecordingWorker(),)).normalize(
-            NormalizationRequest(source=b"original", output_path=destination)
-        )
+        DocumentNormalizer(workers=(RecordingWorker(),)).normalize(source=b"original", output_path=destination)
     assert not destination.parent.exists()
 
 
 def test_failed_chain_does_not_check_existing_destination(tmp_path):
     destination = tmp_path / "existing.bin"
     destination.write_bytes(b"existing")
-    result = DocumentNormalizer(workers=(RecordingWorker(outcome="failed"),)).normalize(
-        NormalizationRequest(source=b"original", output_path=destination)
-    )
+    result = DocumentNormalizer(workers=(RecordingWorker(outcome="failed"),)).normalize(source=b"original", output_path=destination)
     assert result.outcome == "failed"
-    assert result.artifact is None
+    assert result.data is result.path is None
     assert destination.read_bytes() == b"existing"
 
 
@@ -312,11 +305,9 @@ def test_failed_chain_does_not_check_existing_destination(tmp_path):
 def test_publication_handles_empty_and_multichunk_changed_documents(payload, tmp_path):
     worker = RecordingWorker(suffix=b"")
     destination = tmp_path / "final.bin"
-    result = DocumentNormalizer(workers=(worker,)).normalize(
-        NormalizationRequest(source=payload, output_path=destination)
-    )
+    result = DocumentNormalizer(workers=(worker,)).normalize(source=payload, output_path=destination)
     assert result.outcome == "changed"
-    assert result.artifact is not None and result.artifact.path == destination
+    assert result.outcome != "failed" and result.path == destination
     assert destination.read_bytes() == payload
 
 
@@ -330,9 +321,7 @@ def test_publication_write_exception_discards_staging(monkeypatch, tmp_path):
 
     monkeypatch.setattr(coordinator, "write_all_bytes", fail_after_partial_write)
     with pytest.raises(OSError) as caught:
-        DocumentNormalizer(workers=(RecordingWorker(),)).normalize(
-            NormalizationRequest(source=b"original", output_path=destination)
-        )
+        DocumentNormalizer(workers=(RecordingWorker(),)).normalize(source=b"original", output_path=destination)
     assert caught.value is error
     assert not destination.exists()
     assert not list(tmp_path.glob(".raggae-*.part"))
@@ -348,9 +337,7 @@ def test_publication_link_exception_discards_staging(monkeypatch, tmp_path):
 
     monkeypatch.setattr(os, "link", fail_link)
     with pytest.raises(OSError) as caught:
-        DocumentNormalizer(workers=(RecordingWorker(),)).normalize(
-            NormalizationRequest(source=b"original", output_path=destination)
-        )
+        DocumentNormalizer(workers=(RecordingWorker(),)).normalize(source=b"original", output_path=destination)
     assert caught.value is error
     assert not destination.exists()
     assert not list(tmp_path.glob(".raggae-*.part"))
@@ -366,19 +353,17 @@ def test_destination_created_during_publication_is_not_overwritten(monkeypatch, 
 
     monkeypatch.setattr(os, "link", racing_link)
     with pytest.raises(FileExistsError):
-        DocumentNormalizer(workers=(RecordingWorker(),)).normalize(
-            NormalizationRequest(source=b"original", output_path=destination)
-        )
+        DocumentNormalizer(workers=(RecordingWorker(),)).normalize(source=b"original", output_path=destination)
     assert destination.read_bytes() == b"someone else's file"
     assert not list(tmp_path.glob(".raggae-*.part"))
 
 
-@pytest.mark.parametrize("invalid_request", [None, {}, b"source", "source.bin"])
-def test_wrong_request_type_is_rejected_before_workers_run(invalid_request):
+@pytest.mark.parametrize("source", [None, {}, Artifact(data=b"source"), bytearray(b"source")])
+def test_wrong_source_type_is_rejected_before_workers_run(source):
     worker = RecordingWorker()
-    with pytest.raises(TypeError, match="NormalizationRequest"):
-        DocumentNormalizer(workers=(worker,)).normalize(invalid_request)
-    assert not worker.requests
+    with pytest.raises(TypeError, match="source must be a path"):
+        DocumentNormalizer(workers=(worker,)).normalize(source)
+    assert not worker.calls
 
 
 @pytest.mark.parametrize("to_disk", [False, True])
@@ -393,13 +378,11 @@ def test_real_html_workers_chain_encoding_sanitization_and_metadata(to_disk, tmp
             HtmlActiveContentSanitizer(),
             HtmlMetadataSanitizer(),
         )
-    ).normalize(
-        NormalizationRequest(source=original, output_path=destination, declared_encoding="cp1252")
-    )
+    ).normalize(source=original, output_path=destination, declared_encoding="cp1252")
 
     assert result.outcome == "changed"
-    assert result.artifact is not None
-    normalized = result.artifact.read_bytes().decode("utf-8")
+    assert result.outcome != "failed"
+    normalized = result.read_bytes().decode("utf-8")
     assert "<p>Café</p>" in normalized
     assert "script" not in normalized
     assert "author" not in normalized
@@ -416,13 +399,7 @@ def test_real_encoding_change_is_published_after_metadata_no_change(tmp_path):
     destination = tmp_path / "final.html"
     result = DocumentNormalizer(
         workers=(StrictTextEncodingNormalizer(), HtmlMetadataSanitizer())
-    ).normalize(
-        NormalizationRequest(
-            source="<p>Café</p>".encode("cp1252"),
-            output_path=destination,
-            declared_encoding="cp1252",
-        )
-    )
+    ).normalize(source="<p>Café</p>".encode("cp1252"), output_path=destination, declared_encoding="cp1252")
     assert result.outcome == "changed"
     assert [step.report.outcome for step in result.report.steps] == ["changed", "no_change"]
     assert destination.read_bytes() == "<p>Café</p>".encode("utf-8")
@@ -433,10 +410,10 @@ def test_real_encoding_failure_prevents_html_worker_and_publication(tmp_path):
     destination = tmp_path / "final.html"
     result = DocumentNormalizer(
         workers=(StrictTextEncodingNormalizer(), last)
-    ).normalize(NormalizationRequest(source=b"\xffinvalid", output_path=destination))
+    ).normalize(source=b"\xffinvalid", output_path=destination)
     assert result.outcome == "failed"
-    assert result.artifact is None
+    assert result.data is result.path is None
     assert len(result.report.steps) == 1
     assert result.report.steps[0].report.issues
-    assert not last.requests
+    assert not last.calls
     assert not destination.exists()

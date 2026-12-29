@@ -1,10 +1,12 @@
 """Read PDF document elements with Docling, offline, from local models."""
 
+import asyncio
 from collections.abc import Sequence
 from io import BytesIO
 from pathlib import Path
 from stat import S_ISREG
 from typing import Any
+from ..utils.sources import reads_whole_documents
 from ..models import (
     FindingCode,
     TextBlock,
@@ -16,7 +18,7 @@ from ..models import (
 from ..utils.sources import failure, prepare_source
 from ...layout_analysis.models import LayoutAnalysisResult
 from ...shared.docling_pdf import decrypted, pdf_converter
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact
 
 
 class DoclingPdfTextReader:
@@ -57,6 +59,19 @@ class DoclingPdfTextReader:
     def name(self) -> str:
         return "text_reader_docling_pdf"
 
+    async def read_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TextReadResult:
+        """``read``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.read, source, layout=layout, region_ids=region_ids
+        )
+
+    @reads_whole_documents
     def read(
         self,
         source: Path | str | bytes | Artifact,

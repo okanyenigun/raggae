@@ -1,9 +1,10 @@
+import asyncio
 import os
 import stat
 import errno
 import hashlib
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO
 from .policy import IdentityPolicy, IdentityFinding
 from ..utils import require_path
 from ...schemas.result import CheckOutcome, Finding, FactValue
@@ -18,12 +19,23 @@ class FileIdentityProbe:
     validation there is nothing to gain by collecting further findings: a path
     that is a directory has no size worth reporting, and a file over the limit
     must not be hashed.
+
+    Configure it with an ``IdentityPolicy``, or with the policy's fields as keywords
+    (``FileIdentityProbe(max_bytes=50_000_000)``), not both.
     """
 
-    def __init__(self, policy: IdentityPolicy | None = None) -> None:
-        self._policy = policy or IdentityPolicy()
+    def __init__(self, policy: IdentityPolicy | None = None, **settings: Any) -> None:
+        if policy is not None and settings:
+            raise TypeError(
+                "pass an IdentityPolicy or its fields as keywords, not both"
+            )
+        self._policy = policy if policy is not None else IdentityPolicy(**settings)
 
     # --- public interface ------------------------------------------------------
+
+    async def check_async(self, path: Path) -> CheckOutcome:
+        """``check``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.check, path)
 
     def check(self, path: Path) -> CheckOutcome:
         target = require_path(path)

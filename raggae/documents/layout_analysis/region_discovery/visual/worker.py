@@ -1,5 +1,6 @@
 """Render files and locate regions through an injected visual detection service."""
 
+import asyncio
 import pikepdf
 from contextlib import closing
 from pathlib import Path
@@ -7,7 +8,9 @@ from io import BytesIO
 from math import ceil, isfinite
 from stat import S_ISREG
 from PIL import Image, UnidentifiedImageError
-from .base import LayoutDetectionService
+from collections.abc import Generator, Sequence
+from typing import Any, cast
+from .services.base import LayoutDetection, LayoutDetectionService
 from .policy import VisualLayoutPolicy
 from ...models import (
     ImageFrameLocation,
@@ -19,7 +22,12 @@ from ...models import (
     LayoutOutcome,
 )
 from ...utils import resolve_source
-from ....normalization.artifacts import Artifact
+from ....shared.pdfium import PDFIUM, opened_pdf
+from ....shared.artifacts import Artifact, password_message
+from ....shared.image_pages import seek_page
+
+# A step of the analysis: yields one page's image, is sent its detections, returns T.
+type _Steps[T] = Generator[Image.Image, Sequence[LayoutDetection], T]
 
 
 class VisualLayoutAnalyzer:
@@ -27,6 +35,9 @@ class VisualLayoutAnalyzer:
 
     Source/rendering limits do not impose a hard parser or inference time limit.
     The caller owns the service and may reuse it between sequential calls.
+
+    Configure it with a ``VisualLayoutPolicy``, or with the policy's fields as keywords
+    (``VisualLayoutAnalyzer(service=service, dpi=200)``), not both.
     """
 
     def __init__(
@@ -34,11 +45,18 @@ class VisualLayoutAnalyzer:
         *,
         service: LayoutDetectionService,
         policy: VisualLayoutPolicy | None = None,
+        **settings: Any,
     ) -> None:
         if not isinstance(service, LayoutDetectionService):
-            raise TypeError("service must implement detect(image)")
+            raise TypeError(
+                "service must implement detect(image) and detect_async(image)"
+            )
+        if policy is not None and settings:
+            raise TypeError(
+                "pass a VisualLayoutPolicy or its fields as keywords, not both"
+            )
         self._service = service
-        self._policy = policy if policy is not None else VisualLayoutPolicy()
+        self._policy = policy if policy is not None else VisualLayoutPolicy(**settings)
 
     @property
     def policy(self) -> VisualLayoutPolicy:
@@ -52,6 +70,67 @@ class VisualLayoutAnalyzer:
         self,
         source: Path | str | bytes | Artifact,
     ) -> LayoutAnalysisResult:
+        steps = self._steps(source)
+        try:
+            image = next(steps)
+            while True:
+                try:
+                    detections = self._service.detect(image)
+                except Exception as error:
+                    # Back into the page's step, which turns it into an inference_failed finding.
+                    image = steps.throw(error)
+                else:
+                    image = steps.send(detections)
+        except StopIteration as done:
+            return done.value
+        finally:
+            steps.close()
+
+    async def analyze_async(
+        self, source: Path | str | bytes | Artifact
+    ) -> LayoutAnalysisResult:
+        """``analyze``, awaiting the service's ``detect_async``; reading and rendering run in a worker thread."""
+        steps = self._steps(source)
+        try:
+            done, value = await asyncio.to_thread(self._resume, steps, None, None)
+            while not done:
+                try:
+                    detections = await self._service.detect_async(value)
+                except Exception as error:
+                    done, value = await asyncio.to_thread(
+                        self._resume, steps, None, error
+                    )
+                else:
+                    done, value = await asyncio.to_thread(
+                        self._resume, steps, detections, None
+                    )
+            return value
+        finally:
+            steps.close()
+
+    @staticmethod
+    def _resume(
+        steps: _Steps[LayoutAnalysisResult],
+        detections: Sequence[LayoutDetection] | None,
+        error: Exception | None,
+    ) -> tuple[bool, Any]:
+        """Send the detections (or throw the service's error) and run to the next image or the end.
+
+        Returns (done, image or result): a finished generator's StopIteration
+        cannot cross a thread's future, so the end comes back as a value.
+        """
+        try:
+            if error is not None:
+                return False, steps.throw(error)
+            # A generator's first send must be None, before it has yielded anything.
+            return False, steps.send(cast(Sequence[LayoutDetection], detections))
+        except StopIteration as finished:
+            return True, finished.value
+
+    def _steps(
+        self, source: Path | str | bytes | Artifact
+    ) -> _Steps[LayoutAnalysisResult]:
+        """The analysis, written once for both methods: yields each page's image, is sent its detections."""
         source = resolve_source(source)
         try:
             if source.path is None:
@@ -78,20 +157,20 @@ class VisualLayoutAnalyzer:
         if not data:
             return self._failure("decode_failed", "Source is empty.")
         if b"%PDF-" in data[:1024]:
-            return self._pdf(data, source.password)
-        return self._images(data)
+            return (yield from self._pdf(data, source.password))
+        return (yield from self._images(data))
 
     def _detect(
         self,
         image: Image.Image,
         surface: LayoutSurface,
-    ) -> tuple[list[LayoutRegion], list[LayoutFinding]]:
+    ) -> _Steps[tuple[list[LayoutRegion], list[LayoutFinding]]]:
         regions: list[LayoutRegion] = []
         findings: list[LayoutFinding] = []
         assert surface.width is not None and surface.height is not None
         sx, sy = surface.width / image.width, surface.height / image.height
         try:
-            detections = self._service.detect(image)
+            detections = yield image
             for index, detection in enumerate(detections):
                 if index >= self._policy.max_regions_per_page:
                     findings.append(
@@ -161,7 +240,7 @@ class VisualLayoutAnalyzer:
             )
         return regions, findings
 
-    def _images(self, data: bytes) -> LayoutAnalysisResult:
+    def _images(self, data: bytes) -> _Steps[LayoutAnalysisResult]:
         surfaces: list[LayoutSurface] = []
         regions: list[LayoutRegion] = []
         findings: list[LayoutFinding] = []
@@ -176,7 +255,7 @@ class VisualLayoutAnalyzer:
                 # Seek one frame at a time, avoiding an eager full TIFF traversal.
                 for index in range(self._policy.max_pages + 1):
                     try:
-                        document.seek(index)
+                        seek_page(document, index)
                     except EOFError:
                         break
                     if index == self._policy.max_pages:
@@ -214,7 +293,9 @@ class VisualLayoutAnalyzer:
                     ):
                         with rgba.getchannel("A") as alpha:
                             rgb.paste(rgba, mask=alpha)
-                        page_regions, page_findings = self._detect(rgb, surface)
+                        page_regions, page_findings = yield from self._detect(
+                            rgb, surface
+                        )
                     surfaces.append(surface)
                     regions.extend(page_regions)
                     findings.extend(page_findings)
@@ -253,7 +334,7 @@ class VisualLayoutAnalyzer:
             )
         return self._result(surfaces, regions, findings)
 
-    def _pdf(self, data: bytes, password: str | None) -> LayoutAnalysisResult:
+    def _pdf(self, data: bytes, password: str | None) -> _Steps[LayoutAnalysisResult]:
         try:
             import pypdfium2 as pdfium
         except ImportError as error:
@@ -266,10 +347,12 @@ class VisualLayoutAnalyzer:
         try:
             # QPDF supplies UserUnit, which PDFium's public API does not expose.
             with pikepdf.Pdf.open(BytesIO(data), password=password or "") as metadata:
-                with pdfium.PdfDocument(data, password=password) as document:
-                    for index in range(min(len(document), self._policy.max_pages)):
+                with opened_pdf(data, password) as document:
+                    with PDFIUM:
+                        count = len(document)
+                    for index in range(min(count, self._policy.max_pages)):
                         try:
-                            with closing(document[index]) as page:
+                            with PDFIUM, closing(document[index]) as page:
                                 unit = float(
                                     metadata.pages[index].obj.get("/UserUnit", 1)
                                 )
@@ -307,24 +390,24 @@ class VisualLayoutAnalyzer:
                                         may_draw_forms=False,
                                     )
                                 ) as bitmap:
-                                    with (
-                                        bitmap.to_pil() as rendered,
-                                        rendered.convert("RGB") as rgb,
-                                    ):
-                                        page_regions, page_findings = self._detect(
-                                            rgb, surface
-                                        )
-                                surfaces.append(surface)
-                                regions.extend(page_regions)
-                                findings.extend(page_findings)
-                                if metadata.pages[index].obj.get("/Annots"):
-                                    findings.append(
-                                        self._finding(
-                                            "annotation_coverage",
-                                            "Static annotation appearances are rendered; interactive form state is not evaluated.",
-                                            surface.id_,
-                                        )
+                                    with bitmap.to_pil() as rendered:
+                                        rgb = rendered.convert("RGB")
+                            with rgb:
+                                (
+                                    page_regions,
+                                    page_findings,
+                                ) = yield from self._detect(rgb, surface)
+                            surfaces.append(surface)
+                            regions.extend(page_regions)
+                            findings.extend(page_findings)
+                            if metadata.pages[index].obj.get("/Annots"):
+                                findings.append(
+                                    self._finding(
+                                        "annotation_coverage",
+                                        "Static annotation appearances are rendered; interactive form state is not evaluated.",
+                                        surface.id_,
                                     )
+                                )
                         except (
                             pdfium.PdfiumError,
                             pikepdf.PdfError,
@@ -339,7 +422,7 @@ class VisualLayoutAnalyzer:
                                     f"PDF page {index + 1} could not be rendered.",
                                 )
                             )
-                    if len(document) > self._policy.max_pages:
+                    if count > self._policy.max_pages:
                         findings.append(
                             self._finding(
                                 "page_limit",
@@ -349,7 +432,7 @@ class VisualLayoutAnalyzer:
         except pikepdf.PasswordError:
             return self._failure(
                 "invalid_password" if password else "password_required",
-                "PDF could not be opened with the supplied password.",
+                password_message(password),
             )
         except (pikepdf.PdfError, pdfium.PdfiumError, ValueError, OSError):
             findings.append(

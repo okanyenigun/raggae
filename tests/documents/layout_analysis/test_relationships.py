@@ -10,8 +10,8 @@ import pytest
 from pydantic import ValidationError
 
 from raggae.documents.layout_analysis import (
-    DocxBodyLocation, DocxElementLocation, HtmlLayoutAnalyzer, LayoutAnalysisResult,
-    LayoutFinding, LayoutRegion, LayoutSurface, PdfPageLocation, PptxShapeLocation,
+    DocxElementLocation, HtmlLayoutAnalyzer, LayoutAnalysisResult,
+    LayoutFinding, LayoutRegion, LayoutSurface, MarkdownDocumentLocation, MarkdownLinesLocation, PdfPageLocation, PptxShapeLocation,
     PptxSlideLocation, RegionRelationship, RegionRelationshipDetector, RegionRelationshipResult,
     RuleBasedRegionRelationshipDetector, XlsxDrawingLocation, XlsxRangeLocation, XlsxSheetLocation,
 )
@@ -55,7 +55,8 @@ def test_caption_candidates_above_and_below_supported_targets(target_kind, capti
     result = RuleBasedRegionRelationshipDetector().detect(page_map(
         region("target", target_kind, (100, 100, 400, 300)), region("label", caption_kind, box),
     ))
-    assert links(result) == {("caption_candidate", "label", "target", "proximity")}
+    basis = "marked_caption" if caption_kind == "caption" else "proximity"
+    assert links(result) == {("caption_candidate", "label", "target", basis)}
 
 
 @pytest.mark.parametrize("box, kind", [
@@ -124,7 +125,23 @@ def test_clear_nearest_mutual_choice_and_explicit_caption_priority():
     explicit = page_map(region("image", "image", (100, 100, 400, 300)),
                         region("above", "caption", (120, 50, 380, 70)),
                         region("below", "text", (120, 305, 380, 325)))
-    assert links(RuleBasedRegionRelationshipDetector().detect(explicit)) == {("caption_candidate", "above", "image", "proximity")}
+    assert links(RuleBasedRegionRelationshipDetector().detect(explicit)) == {("caption_candidate", "above", "image", "marked_caption")}
+
+
+def test_a_plain_text_between_two_targets_does_not_block_their_captions():
+    first, second = region("first", "table", (100, 100, 500, 200)), region("second", "table", (100, 250, 500, 350))
+    above, below = region("above", "caption", (100, 80, 400, 90)), region("below", "caption", (100, 360, 400, 370))
+    text = region("text", "text", (100, 220, 500, 230))
+    result = RuleBasedRegionRelationshipDetector().detect(page_map(first, second, above, below, text))
+    assert links(result) == {
+        ("caption_candidate", "above", "first", "marked_caption"),
+        ("caption_candidate", "below", "second", "marked_caption"),
+    }
+    assert result.unresolved_region_ids == ("text",)
+    # A target without a caption of its own stays unclear.
+    result = RuleBasedRegionRelationshipDetector().detect(page_map(first, second, above, text))
+    assert links(result) == {("caption_candidate", "above", "first", "marked_caption")}
+    assert result.unresolved_region_ids == ("second", "text")
 
 
 def test_relationships_never_cross_surfaces():
@@ -147,6 +164,65 @@ def test_real_html_sibling_caption_and_ambiguous_figure():
     result = RuleBasedRegionRelationshipDetector().detect(layout)
     assert result.outcome == "partial" and not result.relationships
     assert set(result.unresolved_region_ids) == {region.id for region in layout.regions}
+
+
+def flow(*kinds):
+    """A document without positions, whose regions are named by their kind and place: c0, t1, i2, x3."""
+    letters = {"c": "caption", "t": "table", "i": "image", "x": "text"}
+    return LayoutAnalysisResult(outcome="success", surfaces=(LayoutSurface(id_="body", kind="flow", location=MarkdownDocumentLocation()),), regions=tuple(
+        LayoutRegion(id=f"{letter}{index}", surface_id="body", kind=letters[letter], native_order=index,
+                     location=MarkdownLinesLocation(first_line=index + 1, last_line=index + 1))
+        for index, letter in enumerate(kinds)
+    ))
+
+
+@pytest.mark.parametrize("kinds,pairs", [
+    ("xctx", {("c1", "t2")}),  # above
+    ("xicx", {("c2", "i1")}),  # below
+    ("ctct", {("c0", "t1"), ("c2", "t3")}),  # all above
+    ("icic", {("c1", "i0"), ("c3", "i2")}),  # all below
+    ("icct", {("c1", "i0"), ("c2", "t3")}),  # a figure's below, then a table's above
+    ("iic", {("c2", "i1")}),
+    ("cxt", set()),  # not next to it
+    ("cc", set()),
+    ("txt", set()),
+])
+def test_without_positions_a_caption_belongs_to_its_neighbour(kinds, pairs):
+    result = RuleBasedRegionRelationshipDetector().detect(flow(*kinds))
+    assert result.outcome == "success" and not result.findings
+    assert links(result) == {("caption_candidate", caption, target, "marked_caption") for caption, target in pairs}
+
+
+@pytest.mark.parametrize("kinds", ["tct", "cic", "tctct"])
+def test_without_positions_a_caption_between_two_open_neighbours_is_not_linked(kinds):
+    result = RuleBasedRegionRelationshipDetector().detect(flow("x", *kinds, "x"))
+    assert result.outcome == "partial" and not result.relationships
+    assert len(result.unresolved_region_ids) == len(kinds)
+    assert [finding.code for finding in result.findings] == ["layout.relationship.ambiguous_caption"]
+
+
+def test_neighbours_are_linked_in_a_document_too_long_to_compare_every_pair():
+    layout = flow(*"x" * 600, "c", "t", "x")
+    result = RuleBasedRegionRelationshipDetector().detect(layout)
+    assert links(result) == {("caption_candidate", "c600", "t601", "marked_caption")}
+    small = RegionRelationshipPolicy(max_regions_per_surface=10)
+    assert links(RuleBasedRegionRelationshipDetector(small).detect(layout)) == links(result)
+
+
+def test_a_picture_in_a_table_does_not_take_the_caption_below_the_table():
+    pytest.importorskip("bs4")
+    layout = HtmlLayoutAnalyzer().analyze(source=b"<table><tr><td><img src='a'></td></tr></table><p>Table 1: Badges</p>")
+    table, image, caption = layout.regions
+    assert links(RuleBasedRegionRelationshipDetector().detect(layout)) == {
+        ("contains", table.id, image.id, "native_ancestry"), ("caption_candidate", caption.id, table.id, "marked_caption"),
+    }
+
+
+def test_a_figcaption_deeper_than_its_picture_is_linked_as_its_neighbour():
+    pytest.importorskip("bs4")
+    layout = HtmlLayoutAnalyzer().analyze(source=b"<figure><div><img src='a'></div><figcaption>A lamp</figcaption></figure>")
+    image, caption = layout.regions
+    assert links(RuleBasedRegionRelationshipDetector().detect(layout)) == {("caption_candidate", caption.id, image.id, "marked_caption")}
 
 
 def test_html_ancestry_and_upstream_findings_are_preserved():

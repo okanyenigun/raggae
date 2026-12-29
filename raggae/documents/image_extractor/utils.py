@@ -8,7 +8,8 @@ import re
 from base64 import b64decode
 from binascii import Error as Base64Error
 from collections import Counter
-from collections.abc import Hashable, Sequence
+from collections.abc import Callable, Hashable, Sequence
+from functools import wraps
 from io import BytesIO
 from pathlib import Path
 from stat import S_ISREG
@@ -24,7 +25,7 @@ from .models import (
     ImageMediaType,
 )
 from ..layout_analysis.models import LayoutAnalysisResult, LayoutRegion
-from ..normalization.artifacts import Artifact
+from ..shared.artifacts import Artifact
 from ..shared.sources import as_artifact, select_regions
 
 # Pillow format names of the image files returned as they are. MPO is Pillow's
@@ -53,6 +54,35 @@ def failure(
             ImageExtractFinding(code=code, message=message, page_index=page_index),
         ),
     )
+
+
+def extracts_whole_documents[**P](
+    extract: Callable[P, ImageExtractResult],
+) -> Callable[P, ImageExtractResult]:
+    """Decorate the ``extract`` of an extractor that cannot work by region.
+
+    Given a layout and no ``region_ids``, it extracts from the whole document,
+    and a ``layout_not_used`` finding says so. Named regions are still refused:
+    a caller who asked for some regions must not get the rest.
+    """
+
+    @wraps(extract)
+    def whole(*args: P.args, **kwargs: P.kwargs) -> ImageExtractResult:
+        layout: Any = kwargs.get("layout")
+        if layout is None or kwargs.get("region_ids") is not None:
+            return extract(*args, **kwargs)
+        select_regions(layout, None)  # Only to check it.
+        kwargs["layout"] = None
+        result = extract(*args, **kwargs)
+        if result.outcome not in ("success", "partial"):
+            return result
+        note = ImageExtractFinding(
+            code=ImageFindingCode.LAYOUT_NOT_USED,
+            message="This extractor works on whole documents, so the layout was not used.",
+        )
+        return result.model_copy(update={"findings": (*result.findings, note)})
+
+    return whole
 
 
 def prepare_source(
@@ -413,8 +443,6 @@ def walk(node: Any, skip: frozenset[Any], stop: frozenset[Any]) -> Any:
 
 # Markdown and HTML pictures ----------------------------------------------------
 
-# Raw HTML that draws a picture, inside Markdown.
-HTML_PICTURE = re.compile(r"<\s*(img|picture|svg)\b", re.IGNORECASE)
 _LONGEST_TARGET = 200
 
 

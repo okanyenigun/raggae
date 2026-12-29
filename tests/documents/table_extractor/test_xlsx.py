@@ -22,7 +22,7 @@ from raggae.documents.layout_analysis.models import (
     XlsxSheetLocation,
 )
 from raggae.documents.layout_analysis.region_discovery.xlsx import XlsxLayoutAnalyzer
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.table_extractor import (
     HtmlTableExtractor,
     TableExtractor,
@@ -146,7 +146,7 @@ def test_sources_schema_protocol_and_unchanged_file(tmp_path, source_kind):
         "declared",
         0,
         None,
-        None,
+        "Price list",
     )
     # The title and the note are outside the declared table.
     assert codes(result) == [("cells_outside_tables", 0)]
@@ -252,15 +252,15 @@ def saved_prices_from(workbook):
 def test_backend_warnings_are_reported(monkeypatch):
     import warnings
 
-    import openpyxl
+    from openpyxl.reader.excel import ExcelReader
 
-    real = openpyxl.load_workbook
+    real = ExcelReader.read
 
-    def warn_then_load(*args, **kwargs):
+    def warn_then_read(reader):
         warnings.warn("Data Validation extension is not supported", UserWarning)
-        return real(*args, **kwargs)
+        return real(reader)
 
-    monkeypatch.setattr(openpyxl, "load_workbook", warn_then_load)
+    monkeypatch.setattr(ExcelReader, "read", warn_then_read)
     result = extract(saved_prices())
     assert result.outcome == "success" and codes(result)[-1] == ("backend_coverage", None)
 
@@ -340,20 +340,25 @@ def test_a_range_asked_for_by_id_is_read_as_a_grid():
     data = summary()
     layout = XlsxLayoutAnalyzer().analyze(data)
     (block,) = [r for r in layout.regions if r.location.cell_range == "A1:C3"]
-    assert block.kind == "unknown"
-    assert codes(extract(data, layout=layout)) == [("nothing_selected", None)]
+    assert block.kind == "table"
     (table,) = extract(data, layout=layout, region_ids=[block.id]).tables
-    # No declared table, so no header cells; the merge is one cell with its span.
+    assert extract(data, layout=layout).tables == (table,)
+    # The only table on its sheet, so its first row holds names; the merge is one cell with its span.
     assert grid(table) == [
-        (0, 0, 1, 1, "Region", False),
-        (0, 1, 1, 1, "Year", False),
-        (0, 2, 1, 1, "Units", False),
+        (0, 0, 1, 1, "Region", True),
+        (0, 1, 1, 1, "Year", True),
+        (0, 2, 1, 1, "Units", True),
         (1, 0, 2, 1, "North", False),
         (1, 1, 1, 1, "2025", False),
         (1, 2, 1, 1, "1200", False),
         (2, 1, 1, 1, "2026", False),
         (2, 2, 1, 1, "1350", False),
     ]
+    # A range that is not a table of the sheet has no names, and is read only when asked for.
+    part = sheet_layout(("part", "A2:C3"))
+    assert codes(extract(data, layout=part)) == [("nothing_selected", None)]
+    (table,) = extract(data, layout=part, region_ids=["part"]).tables
+    assert table.caption is None and not any(cell.header for cell in table.cells)
 
 
 def test_header_cells_follow_a_declared_table_inside_a_wider_range():
@@ -428,3 +433,51 @@ def test_non_sheet_locations_and_empty_selections(tmp_path):
     assert codes(XlsxTableExtractor().extract(missing, layout=pdf_layout, region_ids=[])) == [
         ("nothing_selected", None)
     ]
+
+
+def two_sheets():
+    """Two plain sheets, each one table, and a sheet of notes."""
+    workbook = Workbook()
+    workbook.active.title = "North"
+    for name, count in (("North", 3), ("South", 5)):
+        sheet = workbook[name] if name in workbook.sheetnames else workbook.create_sheet(name)
+        for row in (["Part", "Count"], ["Motor", count], ["Pump", None]):
+            sheet.append(row)
+    workbook.create_sheet("Notes").append(["Counted in March."])
+    return save(workbook)
+
+
+@pytest.mark.parametrize("with_layout", [True, False])
+def test_each_sheet_that_is_one_table_is_extracted_with_its_name(with_layout):
+    data = two_sheets()
+    layout = XlsxLayoutAnalyzer().analyze(data) if with_layout else None
+    result = extract(data, layout=layout)
+    assert [(t.sheet_name, t.page_index, t.region_id) for t in result.tables] == [
+        ("North", 0, "sheet-1-r1" if with_layout else None),
+        ("South", 1, "sheet-2-r1" if with_layout else None),
+    ]
+    assert grid(result.tables[1]) == [
+        (0, 0, 1, 1, "Part", True),
+        (0, 1, 1, 1, "Count", True),
+        (1, 0, 1, 1, "Motor", False),
+        (1, 1, 1, 1, "5", False),
+        (2, 0, 1, 1, "Pump", False),
+        (2, 1, 1, 1, "", False),
+    ]
+    assert codes(result) == ([] if with_layout else [("cells_outside_tables", 2)])
+
+
+@pytest.mark.parametrize("with_layout", [True, False])
+def test_a_plain_sheet_said_to_have_no_header_gets_none(with_layout):
+    data = two_sheets()
+    layout = XlsxLayoutAnalyzer().analyze(data) if with_layout else None
+    for table in XlsxTableExtractor(header=False).extract(data, layout=layout).tables:
+        assert not any(cell.header for cell in table.cells)
+        assert table.column_labels() == ("Column 1", "Column 2")
+    with pytest.raises(TypeError, match="header must be a bool"):
+        XlsxTableExtractor(header=1)
+
+
+def test_the_header_option_leaves_declared_tables_as_they_are():
+    (table,) = XlsxTableExtractor(header=False).extract(saved_prices()).tables
+    assert grid(table) == PRICES and table.sheet_name == "Prices"

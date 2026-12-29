@@ -16,7 +16,7 @@ from raggae.documents.layout_analysis import (
     LayoutRegion,
     LayoutSurface,
 )
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from tests.documents.image_extractor.conftest import make_layout
 
 RED, BLUE, GREEN = (200, 30, 30), (30, 30, 200), (30, 160, 30)

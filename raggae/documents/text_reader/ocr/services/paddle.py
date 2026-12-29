@@ -1,5 +1,6 @@
 """Local PaddleOCR text detection + recognition from explicit model folders."""
 
+import asyncio
 from pathlib import Path
 from typing import Any
 from PIL import Image
@@ -64,6 +65,10 @@ class PaddleOcrService:
     @property
     def recognition_model_name(self) -> str:
         return self._recognition_model_name
+
+    async def recognize_async(self, image: Image.Image) -> str:
+        """``recognize``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.recognize, image)
 
     def recognize(self, image: Image.Image) -> str:
         import numpy as np

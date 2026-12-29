@@ -1,5 +1,7 @@
+import asyncio
 import pikepdf
 from pathlib import Path
+from typing import Any
 from .policy import EncryptionPolicy, EncryptionFinding
 from ..utils import require_path, normalize_extension
 from ...schemas.result import CheckOutcome, Finding, FactValue
@@ -17,12 +19,28 @@ class PdfEncryptionProbe:
     Opens strictly. pikepdf rebuilds a damaged cross-reference table by default;
     that is turned off here, so a broken file is reported rather than silently
     repaired into something we never received.
+
+    Configure it with an ``EncryptionPolicy``, or with the policy's fields as keywords
+    (``PdfEncryptionProbe(accept_password_protected=False)``), not both.
     """
 
-    def __init__(self, policy: EncryptionPolicy | None = None) -> None:
-        self._policy = policy or EncryptionPolicy()
+    def __init__(self, policy: EncryptionPolicy | None = None, **settings: Any) -> None:
+        if policy is not None and settings:
+            raise TypeError(
+                "pass an EncryptionPolicy or its fields as keywords, not both"
+            )
+        self._policy = policy if policy is not None else EncryptionPolicy(**settings)
         self._last_rc4_revision = 3
         self._weak_key_bits = 40
+
+    async def check_async(
+        self,
+        path: Path,
+        detected_format: str | None = None,
+        password: str | None = None,
+    ) -> CheckOutcome:
+        """``check``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.check, path, detected_format, password)
 
     def check(
         self,

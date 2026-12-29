@@ -4,6 +4,9 @@ from .models import PdfAccessFinding, PdfAccessIssue, PdfAccessOutcome, PdfAcces
 from .pikepdf import PdfDecryptionNormalizer
 
 __all__ = [
-    "PdfAccessFinding", "PdfAccessIssue",
-    "PdfAccessOutcome", "PdfAccessReport", "PdfDecryptionNormalizer",
+    "PdfAccessFinding",
+    "PdfAccessIssue",
+    "PdfAccessOutcome",
+    "PdfAccessReport",
+    "PdfDecryptionNormalizer",
 ]

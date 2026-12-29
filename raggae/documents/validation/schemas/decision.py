@@ -64,7 +64,7 @@ class DecisionPolicy(BaseModel):
     migration and unacceptable at a public upload endpoint.
     """
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     severity_by_code: dict[str, Severity] = Field(
         default_factory=assemble_default_severities,

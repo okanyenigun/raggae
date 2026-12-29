@@ -19,9 +19,9 @@ from docx.oxml.ns import qn
 
 from raggae.documents.layout_analysis import (
     DocxBodyLocation, DocxElementLocation, DocxLayoutAnalyzer, GeometricReadingOrderResolver,
-    LayoutAnalysisResult, LayoutAnalyzer, LayoutRegion, LayoutSurface,
+    LayoutAnalysisResult, RegionAnalyzer, LayoutRegion, LayoutSurface,
 )
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 
 
 def picture():
@@ -70,7 +70,7 @@ def test_same_map_for_all_public_inputs(source_kind, positional_source, tmp_path
     assert "Example introductory" not in result.model_dump_json()
     assert LayoutAnalysisResult.model_validate_json(result.model_dump_json()) == result
     assert path.read_bytes() == data
-    assert isinstance(worker, LayoutAnalyzer)
+    assert isinstance(worker, RegionAnalyzer)
 
 
 def test_locators_resolve_to_actual_source_elements():
@@ -111,10 +111,12 @@ def test_styled_heading_is_distinct_from_bold_body_text():
     assert [region.kind for region in result.regions] == ["heading", "text"]
 
 
-def test_headers_and_content_controls_report_missing_coverage():
+def test_headers_are_not_part_of_the_map_and_content_controls_report_missing_coverage():
     document = docx.Document()
     document.add_paragraph("Body")
     document.sections[0].header.paragraphs[0].text = "Header"
+    result = DocxLayoutAnalyzer().analyze(source=encode(document))
+    assert result.outcome == "success" and not result.findings
     control = OxmlElement("w:sdt")
     content = OxmlElement("w:sdtContent")
     paragraph = OxmlElement("w:p")
@@ -124,7 +126,7 @@ def test_headers_and_content_controls_report_missing_coverage():
     result = DocxLayoutAnalyzer().analyze(source=encode(document))
     assert result.outcome == "partial"
     assert [region.kind for region in result.regions] == ["text", "unknown"]
-    assert {finding.code for finding in result.findings} >= {"layout.docx.other_stories", "layout.docx.unsupported_block"}
+    assert [finding.code for finding in result.findings] == ["layout.docx.unsupported_block"]
 
 
 def test_floating_image_anchor_is_located_without_claiming_page_geometry():

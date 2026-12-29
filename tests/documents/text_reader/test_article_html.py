@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from raggae.documents.layout_analysis.region_discovery.html import HtmlLayoutAnalyzer
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.text_reader import (
     ArticleHtmlTextReader,
     TextReader,
@@ -271,7 +271,7 @@ def test_layout_regions_are_rejected_before_source_io(tmp_path, monkeypatch):
         type(tmp_path), "open", lambda *a, **k: pytest.fail("must not open")
     )
     reader = ArticleHtmlTextReader()
-    result = reader.read(tmp_path / "missing.html", layout=layout)
+    result = reader.read(tmp_path / "missing.html", layout=layout, region_ids=[region.id for region in layout.regions])
     assert result.outcome == "failed" and not result.blocks
     assert {f.code for f in result.findings} == {"selection_unsupported"}
     assert [f.region_id for f in result.findings] == [r.id for r in layout.regions]
