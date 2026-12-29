@@ -1,10 +1,15 @@
 """Read literal Markdown source without parsing, rendering, or rewriting it."""
 
+import asyncio
 from collections.abc import Sequence
 from pathlib import Path
-from stat import S_ISREG
-from typing import get_args
-from ..utils.sources import prepare_source
+from ..utils.sources import (
+    as_artifact,
+    nothing_selected,
+    read_source_text,
+    require_encoding,
+    select_text_regions,
+)
 from ..models import (
     FindingCode,
     TextBlock,
@@ -12,32 +17,43 @@ from ..models import (
     TextReadFinding,
     TextReadResult,
 )
-
-from ...layout_analysis.models import LayoutAnalysisResult
-from ...normalization.artifacts import Artifact
+from ...layout_analysis.models import LayoutAnalysisResult, LayoutRegion
+from ...shared.artifacts import Artifact
+from ...shared.markdown_text import locate, source_lines
 from ...normalization.models import TextEncoding
 
 
 class RawMarkdownTextReader:
-    """Return the complete decoded Markdown source as one Markdown block.
+    """Return the decoded Markdown source as it is written.
+
+    Without a layout, the complete source is one block. With a layout from
+    ``MarkdownLayoutAnalyzer``, each selected region's lines are one block,
+    without the line ending after the last of them; a region that is a picture
+    inside its lines is refused, as the image extractor returns it.
 
     Preserve markup, whitespace, line endings, raw HTML, and link destinations.
-    Nothing is parsed, rendered, fetched, executed, or sanitized. This worker
-    requires no optional parser and cannot honor layout-region requests.
+    Nothing is parsed, rendered, fetched, executed, or sanitized, and this
+    worker requires no optional parser.
     """
 
     def __init__(self, *, encoding: TextEncoding = "utf-8") -> None:
-        if not isinstance(encoding, str):
-            raise TypeError("encoding must be a string")
-        if encoding not in get_args(TextEncoding):
-            raise ValueError(
-                "encoding must be one of: " + ", ".join(get_args(TextEncoding))
-            )
-        self._encoding = encoding
+        self._encoding: TextEncoding = require_encoding(encoding)
 
     @property
     def name(self) -> str:
         return "text_reader_raw_markdown"
+
+    async def read_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TextReadResult:
+        """``read``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.read, source, layout=layout, region_ids=region_ids
+        )
 
     def read(
         self,
@@ -46,34 +62,15 @@ class RawMarkdownTextReader:
         layout: LayoutAnalysisResult | None = None,
         region_ids: Sequence[str] | None = None,
     ) -> TextReadResult:
-        prepared = prepare_source(
-            source,
-            reader=self.name,
-            layout=layout,
-            region_ids=region_ids,
-            unsupported_message="RawMarkdownTextReader reads whole sources, not layout regions.",
-        )
-        if isinstance(prepared, TextReadResult):
-            return prepared
-        source = prepared
-
-        try:
-            if source.path is not None and not S_ISREG(source.path.stat().st_mode):
-                return self._failure(
-                    FindingCode.SOURCE_UNREADABLE, "Source must be a regular file."
-                )
-            data = source.read_bytes()
-        except OSError:
-            return self._failure(
-                FindingCode.SOURCE_UNREADABLE, "Source could not be read."
-            )
-        try:
-            text = data.decode(self._encoding, errors="strict")
-        except UnicodeDecodeError:
-            return self._failure(
-                FindingCode.DECODE_FAILED,
-                "Source could not be decoded using the configured encoding.",
-            )
+        artifact = as_artifact(source)
+        selected = select_text_regions(layout, region_ids)
+        if selected == ():
+            return nothing_selected(self.name)
+        text = read_source_text(artifact, encoding=self._encoding, reader=self.name)
+        if isinstance(text, TextReadResult):
+            return text
+        if selected is not None:
+            return self._read_regions(text, selected)
 
         if not text:
             return TextReadResult(
@@ -97,9 +94,44 @@ class RawMarkdownTextReader:
             ),
         )
 
-    def _failure(self, code: FindingCode, message: str) -> TextReadResult:
+    def _read_regions(
+        self, text: str, selected: tuple[LayoutRegion, ...]
+    ) -> TextReadResult:
+        lines = source_lines(text)
+        usable, problems = locate(selected, len(lines))
+        blocks: list[TextBlock] = []
+        findings = [
+            TextReadFinding(
+                code=FindingCode(code),
+                message=message,
+                region_id=region.id,
+                page_index=0,
+            )
+            for region, code, message in problems
+        ]
+        for region, (first, last, _) in usable:
+            content = "".join(lines[first - 1 : last]).rstrip("\r\n")
+            if content.strip():
+                blocks.append(
+                    TextBlock(
+                        text=content,
+                        page_index=0,
+                        region_id=region.id,
+                        content_format=TextContentFormat.MARKDOWN,
+                    )
+                )
+            else:
+                findings.append(
+                    TextReadFinding(
+                        code=FindingCode.EMPTY,
+                        message="Region contains only blank lines.",
+                        region_id=region.id,
+                        page_index=0,
+                    )
+                )
         return TextReadResult(
             reader=self.name,
-            outcome="failed",
-            findings=(TextReadFinding(code=code, message=message),),
+            outcome=("partial" if problems else "success") if usable else "failed",
+            blocks=tuple(blocks),
+            findings=tuple(findings),
         )

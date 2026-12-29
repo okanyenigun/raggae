@@ -1,10 +1,12 @@
 """Strict incremental text conversion to a requested encoding, defaulting to UTF-8."""
 
+import asyncio
+from pathlib import Path
 import codecs
 from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import partial
-from typing import BinaryIO, Unpack, overload
+from typing import BinaryIO
 from .errors import InvalidTargetEncoding, InvalidTextEncoding
 from .models import (
     TextEncodingDetailValue,
@@ -15,8 +17,12 @@ from .models import (
 )
 from ..io import SharedInputOutputHandler
 from ..utils import write_all_bytes
-from ..models import NormalizationRequest, NormalizationResult, TextEncoding
-from ..request import NormalizationArguments, resolve_request
+from ..models import (
+    NormalizationResult,
+    NormalizationSource,
+    TextEncoding,
+    check_encoding,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,34 +65,49 @@ class StrictTextEncodingNormalizer:
     def name(self) -> str:
         return "normalization_strict_text_encoding"
 
-    @overload
-    def normalize(
-        self, request: NormalizationRequest
-    ) -> NormalizationResult[TextEncodingReport]: ...
-
-    @overload
-    def normalize(
-        self, **kwargs: Unpack[NormalizationArguments]
-    ) -> NormalizationResult[TextEncodingReport]: ...
+    async def normalize_async(
+        self,
+        source: NormalizationSource,
+        *,
+        output_path: Path | str | None = None,
+        declared_encoding: TextEncoding | None = None,
+        target_encoding: TextEncoding = "utf-8",
+    ) -> NormalizationResult[TextEncodingReport]:
+        """``normalize``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.normalize,
+            source,
+            output_path=output_path,
+            declared_encoding=declared_encoding,
+            target_encoding=target_encoding,
+        )
 
     def normalize(
         self,
-        request: NormalizationRequest | None = None,
-        **kwargs: object,
+        source: NormalizationSource,
+        *,
+        output_path: Path | str | None = None,
+        declared_encoding: TextEncoding | None = None,
+        target_encoding: TextEncoding = "utf-8",
     ) -> NormalizationResult[TextEncodingReport]:
-        """Accept a request or its keyword fields, without caller-managed streams."""
-        request = resolve_request(request, kwargs)
+        """Normalize ``source`` (a path or bytes) in memory, or into ``output_path`` when given.
 
-        report, artifact = self._io_handler.execute(
-            source=request.source,
-            output_path=request.output_path,
+        ``declared_encoding`` is the source's encoding when it is known; the text is written as ``target_encoding``.
+        """
+        declared = (
+            None
+            if declared_encoding is None
+            else check_encoding(declared_encoding, "declared_encoding")
+        )
+        return self._io_handler.execute(
+            source=source,
+            output_path=output_path,
             transform=partial(
                 self._transform,
-                declared_encoding=request.declared_encoding,
-                target_encoding=request.target_encoding,
+                declared_encoding=declared,
+                target_encoding=check_encoding(target_encoding, "target_encoding"),
             ),
         )
-        return NormalizationResult(report=report, artifact=artifact)
 
     def _transform(
         self,
@@ -246,7 +267,9 @@ class StrictTextEncodingNormalizer:
             raise InvalidTargetEncoding from error
         # Keep destination exceptions outside the encoding-error boundary.
         write_all_bytes(
-            writer, encoded, error_message="output stream did not return a valid byte count"
+            writer,
+            encoded,
+            error_message="output stream did not return a valid byte count",
         )
 
     def _read_prefix(self, reader: BinaryIO) -> bytes:

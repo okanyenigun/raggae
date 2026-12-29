@@ -4,6 +4,7 @@ PyMuPDF is licensed AGPL-3.0 or under an Artifex commercial licence; it is an
 opt-in extra (``raggae[text-pymupdf]``), shared with the PyMuPDF text reader.
 """
 
+import asyncio
 import warnings
 from collections.abc import Sequence
 from io import BytesIO
@@ -29,7 +30,7 @@ from ..utils import (
     too_many_pixels,
 )
 from ...layout_analysis.models import LayoutAnalysisResult, LayoutRegion, LayoutSurface
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact, password_message
 from ...shared.pdf_geometry import (
     Box,
     displayed_size,
@@ -81,6 +82,18 @@ class PyMuPdfImageExtractor:
     @property
     def name(self) -> str:
         return "image_extractor_pymupdf"
+
+    async def extract_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> ImageExtractResult:
+        """``extract``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.extract, source, layout=layout, region_ids=region_ids
+        )
 
     def extract(
         self,
@@ -286,9 +299,7 @@ class PyMuPdfImageExtractor:
                 if password
                 else ImageFindingCode.PASSWORD_REQUIRED
             )
-            return failure(
-                extractor, code, "PDF could not be opened with the supplied password."
-            )
+            return failure(extractor, code, password_message(password))
         except (pikepdf.PdfError, ValueError, TypeError, KeyError, OSError):
             return failure(
                 extractor, ImageFindingCode.DECODE_FAILED, "PDF could not be opened."

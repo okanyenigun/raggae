@@ -16,7 +16,7 @@ from raggae.documents.layout_analysis import (
     LayoutSurface,
     PdfPageLocation,
 )
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.text_reader import (
     JqJsonTextReader,
     RecordJsonTextReader,
@@ -119,6 +119,7 @@ def test_common_inputs_and_result_contract(
             "page_index",
             "region_id",
             "content_format",
+            "sheet_name",
             "method",
         }
     assert TextReadResult.model_validate_json(result.model_dump_json()) == result
@@ -347,7 +348,9 @@ def test_layout_requests_reject_before_io(tmp_path, monkeypatch, fake_jq, layout
         raise AssertionError("Unsupported layout selection must not access source")
 
     monkeypatch.setattr(Path, "stat", forbidden)
-    result = make_reader(kind).read(tmp_path / "missing.json", layout=layout)
+    result = make_reader(kind).read(
+        tmp_path / "missing.json", layout=layout, region_ids=[region.id for region in layout.regions]
+    )
     assert result.outcome == "failed" and not result.blocks
     assert result.findings[0].region_id == "first"
     assert result.findings[0].code == "selection_unsupported"

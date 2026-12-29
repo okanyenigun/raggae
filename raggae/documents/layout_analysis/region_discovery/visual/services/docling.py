@@ -1,10 +1,11 @@
 """Docling's Heron-family layout model, run locally through Transformers."""
 
+import asyncio
 from importlib import import_module
 from pathlib import Path
 from PIL import Image
 from .labels import region_kind
-from ..base import LayoutDetection
+from .base import LayoutDetection
 
 
 class DoclingLayoutService:
@@ -36,6 +37,10 @@ class DoclingLayoutService:
         self._model.to(device).eval()
         self._device = device
         self._threshold = threshold
+
+    async def detect_async(self, image: Image.Image) -> tuple[LayoutDetection, ...]:
+        """``detect``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.detect, image)
 
     def detect(self, image: Image.Image) -> tuple[LayoutDetection, ...]:
         torch = import_module("torch")

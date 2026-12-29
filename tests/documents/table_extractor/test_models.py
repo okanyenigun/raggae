@@ -65,6 +65,7 @@ def test_shared_codes_keep_the_text_reader_values():
     assert {code.name for code in TableFindingCode} - {code.name for code in shared} == {
         "CELLS_OUTSIDE_TABLES",
         "EMPTY_TABLE",
+        "GRID_MISMATCH",
         "NESTED_TABLE",
         "SPAN_SHORTENED",
     }

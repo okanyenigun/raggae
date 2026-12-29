@@ -15,9 +15,9 @@ from PIL import Image
 from pypdf import PdfReader
 import pytest
 
+from tests.documents.normalization.helpers import source_bytes
+
 from raggae.documents.normalization import (
-    Artifact,
-    NormalizationRequest,
     PdfDecryptionNormalizer,
 )
 
@@ -251,19 +251,15 @@ def content_snapshot(data: bytes, password: str = "") -> dict:
 
 
 @pytest.mark.parametrize("password", [USER_PASSWORD, OWNER_PASSWORD])
-@pytest.mark.parametrize("source_kind", ["path", "bytes", "artifact"])
+@pytest.mark.parametrize("source_kind", ["path", "bytes"])
 @pytest.mark.parametrize("disk", [False, True])
 def test_unlock_preserves_rich_document_content(encrypted_fixture, password, source_kind, disk, tmp_path):
-    source = Artifact(data=encrypted_fixture, password=password)
+    source = encrypted_fixture
     if source_kind == "path":
         path = tmp_path / "original.pdf"
         path.write_bytes(encrypted_fixture)
-        source = Artifact(path=path, password=password)
-    elif source_kind == "artifact":
-        source = Artifact(data=encrypted_fixture, password=password)
-    request = NormalizationRequest(
-        source=source, output_path=tmp_path / "unlocked.pdf" if disk else None,
-    )
+        source = path
+    request = dict(source=source, password=password, output_path=tmp_path / "unlocked.pdf" if disk else None)
     before = content_snapshot(encrypted_fixture, password)
     assert len(before["pages"]) == 2
     assert before["pages"][0]["rotation"] == 0
@@ -272,14 +268,14 @@ def test_unlock_preserves_rich_document_content(encrypted_fixture, password, sou
     assert before["pages"][1]["geometry"]["/MediaBox"] == (0, 0, 600, 420)
     assert [item["subtype"] for item in before["pages"][0]["annotations"]] == ["/Text", "/Link", "/Widget"]
     assert before["attachment"][2] == b"Keep the embedded attachment, too.\n"
-    result = PdfDecryptionNormalizer().normalize(request)
+    result = PdfDecryptionNormalizer().normalize(**request)
     assert result.outcome == "changed"
     assert result.report.page_count == 2
-    unlocked = result.artifact.read_bytes()
+    unlocked = result.read_bytes()
     with pikepdf.Pdf.open(BytesIO(unlocked)) as pdf:
         assert not pdf.is_encrypted
     assert content_snapshot(unlocked) == before
-    assert request.source.read_bytes() == encrypted_fixture
+    assert source_bytes(request["source"]) == encrypted_fixture
     assert not list(tmp_path.glob(".raggae-*.part"))
 
 
@@ -299,12 +295,10 @@ def render_pages(path: Path, prefix: Path, password: str = "") -> list[Path]:
 def test_unlock_preserves_every_rendered_pixel(encrypted_fixture, password, tmp_path):
     original = tmp_path / "original.pdf"
     original.write_bytes(encrypted_fixture)
-    result = PdfDecryptionNormalizer().normalize(NormalizationRequest(
-        source=Artifact(path=original, password=password), output_path=tmp_path / "unlocked.pdf",
-    ))
+    result = PdfDecryptionNormalizer().normalize(source=original, password=password, output_path=tmp_path / "unlocked.pdf")
     assert result.outcome == "changed"
     before = render_pages(original, tmp_path / "before", USER_PASSWORD)
-    after = render_pages(result.artifact.path, tmp_path / "after")
+    after = render_pages(result.path, tmp_path / "after")
     assert len(before) == len(after) == 2
     for original_page, unlocked_page in zip(before, after, strict=True):
         with Image.open(original_page) as first, Image.open(unlocked_page) as second:

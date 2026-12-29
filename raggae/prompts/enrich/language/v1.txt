@@ -1,0 +1,1 @@
+The chunk's main language, as a lowercase ISO 639-1 code such as en, de or tr.

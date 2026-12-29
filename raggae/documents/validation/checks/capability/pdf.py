@@ -1,8 +1,10 @@
+import asyncio
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 from pypdf.generic import IndirectObject, NullObject
+from typing import Any
 from .policy import CapabilityPolicy, CapabilityFinding
 from ..utils import require_path, applicability, unreadable, make_finding
 from ...schemas.result import CheckOutcome, Finding, FactValue
@@ -22,10 +24,26 @@ class PdfCapabilityProbe:
 
     A scanned page is rarely empty — a stray header or page number survives — so
     "has text" requires nonempty text meeting the policy's character floor.
+
+    Configure it with a ``CapabilityPolicy``, or with the policy's fields as keywords
+    (``PdfCapabilityProbe(sampled_pages=5)``), not both.
     """
 
-    def __init__(self, policy: CapabilityPolicy | None = None) -> None:
-        self._policy = policy or CapabilityPolicy()
+    def __init__(self, policy: CapabilityPolicy | None = None, **settings: Any) -> None:
+        if policy is not None and settings:
+            raise TypeError(
+                "pass a CapabilityPolicy or its fields as keywords, not both"
+            )
+        self._policy = policy if policy is not None else CapabilityPolicy(**settings)
+
+    async def check_async(
+        self,
+        path: Path,
+        detected_format: str | None = None,
+        password: str | None = None,
+    ) -> CheckOutcome:
+        """``check``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.check, path, detected_format, password)
 
     def check(
         self,
@@ -119,11 +137,14 @@ class PdfCapabilityProbe:
         decoding pixels. Track visited objects so reused or cyclic forms terminate.
         Missing/null dictionaries are empty; inspection failures are not absence.
         """
+
         def resolve(value: object) -> object:
             if isinstance(value, IndirectObject):
                 resolved = value.get_object()
                 if resolved is None:
-                    raise _ResourceInspectionError("PDF resource reference cannot be resolved.")
+                    raise _ResourceInspectionError(
+                        "PDF resource reference cannot be resolved."
+                    )
                 return resolved
             return value
 
@@ -150,14 +171,20 @@ class PdfCapabilityProbe:
                 if subtype == "/Image":
                     return True
                 if subtype == "/Form":
-                    resources = dictionary(xobject.get("/Resources"), "form resources", optional=True)
-                    nested = dictionary(resources.get("/XObject"), "form XObjects", optional=True)
+                    resources = dictionary(
+                        xobject.get("/Resources"), "form resources", optional=True
+                    )
+                    nested = dictionary(
+                        resources.get("/XObject"), "form XObjects", optional=True
+                    )
                     pending.extend(nested.values())
             return False
         except _ResourceInspectionError:
             raise
         except (OSError, ValueError, TypeError, KeyError, PdfReadError) as error:
-            raise _ResourceInspectionError("PDF image resources could not be inspected.") from error
+            raise _ResourceInspectionError(
+                "PDF image resources could not be inspected."
+            ) from error
 
     def _check_empty(
         self, sampled: Sequence[object], has_text: bool, pages_with_images: int

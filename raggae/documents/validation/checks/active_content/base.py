@@ -13,6 +13,13 @@ class ActiveContentProbe(Protocol):
     @property
     def handles(self) -> frozenset[str]: ...
 
+    async def check_async(
+        self,
+        path: Path,
+        detected_format: str | None = None,
+        password: str | None = None,
+    ) -> CheckOutcome: ...
+
     def check(
         self,
         path: Path,

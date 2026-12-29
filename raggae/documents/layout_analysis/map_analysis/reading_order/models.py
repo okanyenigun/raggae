@@ -1,4 +1,4 @@
-"""Suggested geometric precedence, separate from extracted-content ordering."""
+"""Suggested precedence between regions, separate from extracted-content ordering."""
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typing import Literal, Self
@@ -10,7 +10,17 @@ class ReadingOrderEdge(BaseModel):
 
     before_region_id: str = Field(min_length=1)
     after_region_id: str = Field(min_length=1)
-    basis: Literal["vertical_gap", "horizontal_gap", "page_order"]
+    basis: Literal[
+        "vertical_gap",
+        "horizontal_gap",
+        "page_order",
+        "native_order",
+        "cell_position",
+        "above",
+        "beside",
+        "position",
+        "model",
+    ]
 
     @model_validator(mode="after")
     def _different_regions(self) -> Self:
@@ -20,7 +30,7 @@ class ReadingOrderEdge(BaseModel):
 
 
 class ReadingOrderResult(BaseModel):
-    """Edges are suggestions; success means geometric processing completed."""
+    """Edges are suggestions that name their basis; success means nothing was left unresolved."""
 
     model_config = ConfigDict(frozen=True)
 

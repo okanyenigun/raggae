@@ -1,6 +1,7 @@
 """Independent document text readers and their common output contract."""
 
 from .base import TextReader
+from .coordinators import DocumentText, DocumentTextReader
 from .csv import (
     UnstructuredCsvTextReader,
     CsvJsonTextReader,
@@ -36,10 +37,12 @@ from .models import (
     TextReadResult,
 )
 from .ocr import (
+    LLMOcrService,
     OcrService,
     OcrTextReader,
     OllamaOcrService,
     PaddleOcrService,
+    TableOcrService,
     TesseractOcrService,
 )
 from .pdf import (
@@ -65,6 +68,8 @@ from .xlsx import (
 )
 
 __all__ = [
+    "DocumentText",
+    "DocumentTextReader",
     "FindingCode",
     "ArticleHtmlTextReader",
     "CsvJsonTextReader",
@@ -83,6 +88,7 @@ __all__ = [
     "JqJsonTextReader",
     "MarkItDownPdfTextReader",
     "MarkdownTextReader",
+    "LLMOcrService",
     "OcrService",
     "OcrTextReader",
     "OllamaOcrService",
@@ -99,6 +105,7 @@ __all__ = [
     "PyMuPdfTextReader",
     "PypdfTextReader",
     "RawMarkdownTextReader",
+    "TableOcrService",
     "TesseractOcrService",
     "TextBlock",
     "TextContentFormat",

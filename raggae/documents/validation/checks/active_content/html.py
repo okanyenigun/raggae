@@ -1,7 +1,9 @@
+import asyncio
 import re
 import codecs
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import Any
 from .base import reference_finding
 from .policy import ActiveContentPolicy, ActiveContentFinding
 from ..utils import require_path, applicability, unreadable, make_finding
@@ -37,10 +39,29 @@ class _HtmlFeatures(HTMLParser):
 
 
 class HtmlActiveContentProbe:
-    """Inspects actual tags/attributes, without executing or fetching content."""
+    """Inspects actual tags/attributes, without executing or fetching content.
 
-    def __init__(self, policy: ActiveContentPolicy | None = None) -> None:
-        self._policy = policy or ActiveContentPolicy()
+    Configure it with an ``ActiveContentPolicy``, or with the policy's fields as keywords
+    (``HtmlActiveContentProbe(allowed_reference_hosts={"example.com"})``), not both.
+    """
+
+    def __init__(
+        self, policy: ActiveContentPolicy | None = None, **settings: Any
+    ) -> None:
+        if policy is not None and settings:
+            raise TypeError(
+                "pass an ActiveContentPolicy or its fields as keywords, not both"
+            )
+        self._policy = policy if policy is not None else ActiveContentPolicy(**settings)
+
+    async def check_async(
+        self,
+        path: Path,
+        detected_format: str | None = None,
+        password: str | None = None,
+    ) -> CheckOutcome:
+        """``check``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.check, path, detected_format, password)
 
     def check(
         self,

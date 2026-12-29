@@ -1,21 +1,33 @@
 """Read stored PDF text with pdfminer.six's layout analysis, by page or region."""
 
-from collections.abc import Iterator, Sequence
+import asyncio
+from collections.abc import Sequence
 from io import BytesIO
 from math import isclose
 from pathlib import Path
 from stat import S_ISREG
 from typing import Any
-from .geometry import Box, displayed_size, inside, pdf_box, user_unit, visible_crop
+from ...shared.pdf_geometry import (
+    Box,
+    displayed_box,
+    displayed_size,
+    inside,
+    pdf_box,
+    text_turn,
+    upright_box,
+    user_unit,
+    visible_crop,
+)
 from ..models import FindingCode, TextBlock, TextReadFinding, TextReadResult
-from ..utils.sources import as_artifact, failure, nothing_selected, select_regions
+from ..utils.pdfminer_text import backend_errors, page_characters
+from ..utils.sources import as_artifact, failure, nothing_selected, select_text_regions
 from ...layout_analysis.models import (
     LayoutAnalysisResult,
     LayoutRegion,
     LayoutSurface,
     PdfPageLocation,
 )
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact, password_message
 
 
 class PdfminerTextReader:
@@ -25,8 +37,9 @@ class PdfminerTextReader:
     the visible (cropped) area; region reads translate ``NativePdfLayoutAnalyzer``
     boxes to PDF space, and regions sharing characters are both rejected, as in
     ``PdfplumberTextReader``. pdfminer's layout analysis (default ``LAParams``)
-    then groups only the selected characters into lines and text boxes. Each
-    block holds one page or region; text boxes are separated by a blank line.
+    then groups only the selected characters into lines and text boxes, those
+    written in another direction, such as sideways, apart. Each block holds one
+    page or region; text boxes are separated by a blank line.
     No OCR; images and annotations are out of scope.
     """
 
@@ -36,6 +49,18 @@ class PdfminerTextReader:
     def name(self) -> str:
         return "text_reader_pdfminer"
 
+    async def read_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TextReadResult:
+        """``read``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.read, source, layout=layout, region_ids=region_ids
+        )
+
     def read(
         self,
         source: Path | str | bytes | Artifact,
@@ -44,7 +69,7 @@ class PdfminerTextReader:
         region_ids: Sequence[str] | None = None,
     ) -> TextReadResult:
         artifact = as_artifact(source)
-        selected = select_regions(layout, region_ids)
+        selected = select_text_regions(layout, region_ids)
         if selected == ():
             return nothing_selected(self.name)
         try:
@@ -78,7 +103,7 @@ class PdfminerTextReader:
                 "pdfminer text reading requires: pip install 'raggae[text-pdf]'"
             ) from error
         password = artifact.password
-        errors = PdfminerTextReader._backend_errors()
+        errors = backend_errors()
         try:
             document = PDFDocument(PDFParser(BytesIO(data)), password=password or "")
             pages = list(PDFPage.create_pages(document))
@@ -88,9 +113,7 @@ class PdfminerTextReader:
                 if password
                 else FindingCode.PASSWORD_REQUIRED
             )
-            return self._failure(
-                code, "PDF could not be opened with the supplied password."
-            )
+            return self._failure(code, password_message(password))
         except errors:
             return self._failure(FindingCode.DECODE_FAILED, "PDF could not be opened.")
         if not pages:
@@ -178,9 +201,6 @@ class PdfminerTextReader:
         regions: list[LayoutRegion] | None,
         surfaces: dict[str, LayoutSurface],
     ) -> tuple[list[TextBlock], list[TextReadFinding], int]:
-        from pdfminer.converter import PDFPageAggregator
-        from pdfminer.layout import LAParams, LTChar, LTPage, LTTextContainer
-        from pdfminer.pdfinterp import PDFPageInterpreter, PDFResourceManager
         from pdfminer.pdftypes import resolve1
 
         rotation = page.rotate % 360
@@ -214,18 +234,11 @@ class PdfminerTextReader:
         if not scopes:
             return [], findings, 0
 
-        # Raw characters (no layout analysis yet) in pdfminer's device space.
-        resources = PDFResourceManager()
-        device = PDFPageAggregator(resources, laparams=None)
-        PDFPageInterpreter(resources, device).process_page(page)
-        rendered = device.get_result()
         to_pdf = PdfminerTextReader._device_to_pdf(page.mediabox, rotation)
         chosen: list[list[Any]] = [[] for _ in scopes]
         conflicts: set[int] = set()
-        for character in PdfminerTextReader._characters(rendered, LTChar):
+        for character in page_characters(page):
             box = to_pdf(character.bbox)
-            # Group in PDF space, where text runs as written; on a rotated page
-            # the displayed space would make pdfminer stack letters vertically.
             character.set_bbox(box)
             if not inside(crop, box):
                 continue
@@ -250,17 +263,7 @@ class PdfminerTextReader:
                 )
                 continue
             completed += 1
-            # Group only this scope's characters, as pdfminer would a page.
-            container = LTPage(index + 1, crop)
-            for character in chosen[number]:
-                container.add(character)
-            container.analyze(LAParams())
-            content = "\n\n".join(
-                text
-                for item in container
-                if isinstance(item, LTTextContainer)
-                and (text := item.get_text().strip("\n")).strip()
-            )
+            content = PdfminerTextReader._text(chosen[number], crop, rotation)
             if not content:
                 findings.append(
                     PdfminerTextReader._finding(
@@ -281,17 +284,43 @@ class PdfminerTextReader:
         return failure(self.name, code, message)
 
     @staticmethod
-    def _characters(node: Any, kind: type) -> Iterator[Any]:
-        """Characters in content order, including those inside form XObjects."""
-        pending = [iter(node)]
-        while pending:
-            item = next(pending[-1], None)
-            if item is None:
-                pending.pop()
-            elif isinstance(item, kind):
-                yield item
-            elif hasattr(item, "__iter__"):
-                pending.append(iter(item))
+    def _text(characters: list[Any], crop: Box, rotation: int) -> str:
+        """The characters' text boxes, as pdfminer groups them on a page that has only them.
+
+        pdfminer would stack the letters of a turned text, so each direction is grouped
+        on its own, turned upright. Boxes are in PDF space, matrices as displayed.
+        """
+        from pdfminer.layout import LAParams, LTPage, LTTextContainer
+
+        by_turn: dict[int, list[Any]] = {}
+        for character in characters:
+            turn = (text_turn(character.matrix) - rotation) % 360
+            by_turn.setdefault(turn, []).append(character)
+        groups = []
+        for turn, group in by_turn.items():
+            top = min(
+                displayed_box(character.bbox, crop, rotation, 1)[1]
+                for character in group
+            )
+            # In PDF space the y axis points up, so a turn has the other direction.
+            back = (360 - turn) % 360
+            container = LTPage(1, upright_box(crop, back))
+            for character in group:
+                character.set_bbox(upright_box(character.bbox, back))
+                container.add(character)
+            container.analyze(LAParams())
+            groups.append(
+                (
+                    top,
+                    "\n\n".join(
+                        text
+                        for item in container
+                        if isinstance(item, LTTextContainer)
+                        and (text := item.get_text().strip("\n")).strip()
+                    ),
+                )
+            )
+        return "\n\n".join(text for _, text in sorted(groups) if text)
 
     @staticmethod
     def _device_to_pdf(media: Any, rotation: int) -> Any:
@@ -312,26 +341,6 @@ class PdfminerTextReader:
             return min(ax, bx), min(ay, by), max(ax, bx), max(ay, by)
 
         return convert
-
-    @staticmethod
-    def _backend_errors() -> tuple[type[BaseException], ...]:
-        from pdfminer.pdftypes import PDFException
-        from pdfminer.psparser import PSException
-
-        return (
-            PDFException,
-            PSException,
-            ValueError,
-            TypeError,
-            KeyError,
-            IndexError,
-            AttributeError,
-            AssertionError,
-            ZeroDivisionError,
-            OverflowError,
-            RecursionError,
-            OSError,
-        )
 
     @staticmethod
     def _finding(

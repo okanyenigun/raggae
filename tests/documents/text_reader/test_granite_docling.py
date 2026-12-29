@@ -182,7 +182,7 @@ def test_failed_conversion_is_decode_failed(models, make_reader_pdf, status):
 
 
 def test_sources_passwords_and_non_pdf(models, make_reader_pdf):
-    from raggae.documents.normalization import Artifact
+    from raggae.documents.shared.artifacts import Artifact
 
     doc = document(1)
     doc.add_text(label=DocItemLabel.TEXT, text="Secret", prov=prov(1))
@@ -199,7 +199,7 @@ def test_sources_passwords_and_non_pdf(models, make_reader_pdf):
 def test_layout_regions_are_rejected(models, make_reader_pdf):
     data = make_reader_pdf()
     layout = NativePdfLayoutAnalyzer().analyze(data)
-    result = reader_with(document(1), models).read(data, layout=layout)
+    result = reader_with(document(1), models).read(data, layout=layout, region_ids=[region.id for region in layout.regions])
     assert result.outcome == "failed" and not result.blocks
     assert {f.code for f in result.findings} == {"selection_unsupported"}
     assert (

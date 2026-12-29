@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from raggae.documents.normalization import (
-    NormalizationRequest,
+    DocumentNormalizer,
     StrictTextEncodingNormalizer,
     TextEncodingFinding,
     NormalizationWorker,
@@ -169,7 +169,7 @@ def test_non_utf8_without_evidence_is_not_guessed(content):
 ])
 def test_unknown_and_non_text_source_codecs_are_configuration_errors(declaration):
     with pytest.raises(ValueError, match="declared_encoding must be one of"):
-        NormalizationRequest(source=b"\xff", output_path=None, declared_encoding=declaration)
+        DocumentNormalizer(workers=()).normalize(source=b"\xff", output_path=None, declared_encoding=declaration)
 
 
 @pytest.mark.parametrize("content", [
@@ -257,7 +257,7 @@ def test_invalid_chunk_sizes_raise(chunk_size):
 ])
 def test_invalid_declarations_are_rejected_at_request_boundary(declaration, error):
     with pytest.raises(error):
-        NormalizationRequest(source=b"hello", output_path=None, declared_encoding=declaration)
+        DocumentNormalizer(workers=()).normalize(source=b"hello", output_path=None, declared_encoding=declaration)
 
 
 def test_transform_trusts_stream_capabilities_supplied_by_io_handler():

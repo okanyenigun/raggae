@@ -1,5 +1,6 @@
-"""Read Word main-body text as if tracked changes were accepted."""
+"""Read Word text, with its text boxes and notes, as if tracked changes were accepted."""
 
+import asyncio
 from collections.abc import Sequence
 from io import BytesIO
 from pathlib import Path
@@ -7,7 +8,7 @@ from stat import S_ISREG
 from typing import Any
 from zipfile import BadZipFile, ZipFile
 from ..models import FindingCode, TextBlock, TextReadFinding, TextReadResult
-from ..utils.sources import as_artifact, failure, nothing_selected, select_regions
+from ..utils.sources import as_artifact, failure, nothing_selected, select_text_regions
 from ...layout_analysis.models import (
     DocxElementLocation,
     LayoutAnalysisResult,
@@ -16,30 +17,35 @@ from ...layout_analysis.models import (
 from ...shared.docx_text import (
     DELETED,
     DRAWINGS,
+    NOTES,
     R,
     UNSUPPORTED,
     W,
     WRAPPERS,
+    Notes,
     alt_text,
     paragraph_text,
     resolve,
     table_text,
+    text_boxes,
     unreadable,
 )
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact
 
 
 class DocxTextReader:
-    """Return plain-text blocks from the main body of a Word document.
+    """Return plain-text blocks from a Word document.
 
     Without a layout, each nonempty body paragraph and each table becomes one
-    block; content controls are read as ordinary body content. With a layout
+    block; content controls are read as ordinary body content. The paragraphs and
+    tables of a text box follow the paragraph or table it is drawn in, and then
+    each footnote and endnote that it refers to, one block each. With a layout
     from ``DocxLayoutAnalyzer``, each selected region becomes one block, and an
     image inside a selected paragraph or table belongs only to its own region.
     Tracked changes are read as if accepted. Tables put one row per line with
     cells joined by `` | ``; a merged cell is read once. Image alt text is read.
-    Text boxes, headers, footers, footnotes, endnotes, and comments are not
-    read; findings say when they hold text. List numbering is not added.
+    Headers, footers and comments are not read; a finding says when they hold
+    text. The numbers of lists and notes are not added.
     """
 
     _INFORMATIONAL = frozenset(
@@ -56,10 +62,10 @@ class DocxTextReader:
             "Tracked changes were read as if accepted: insertions kept, deletions omitted."
         ),
         FindingCode.OTHER_PARTS_UNREAD: (
-            "Headers, footers, footnotes, endnotes, or comments contain text that "
-            "was not read; only the main body is read."
+            "Headers, footers, comments, or notes outside the selection contain text "
+            "that was not read."
         ),
-        FindingCode.TEXT_BOXES_UNREAD: "Text boxes were not read.",
+        FindingCode.TEXT_BOXES_UNREAD: "Text boxes outside the selection were not read.",
         FindingCode.UNSUPPORTED_CONTENT: (
             "Embedded objects, equations, or imported content were not read."
         ),
@@ -69,6 +75,18 @@ class DocxTextReader:
     def name(self) -> str:
         return "text_reader_docx"
 
+    async def read_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TextReadResult:
+        """``read``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.read, source, layout=layout, region_ids=region_ids
+        )
+
     def read(
         self,
         source: Path | str | bytes | Artifact,
@@ -77,7 +95,7 @@ class DocxTextReader:
         region_ids: Sequence[str] | None = None,
     ) -> TextReadResult:
         artifact = as_artifact(source)
-        selected = select_regions(layout, region_ids)
+        selected = select_text_regions(layout, region_ids)
         if selected == ():
             return nothing_selected(self.name)
         try:
@@ -129,7 +147,7 @@ class DocxTextReader:
         try:
             if selected is None:
                 return self._read_body(document)
-            return self._read_regions(document, selected)
+            return self._read_regions(document, selected, region_ids is None)
         except RecursionError:
             return self._failure(
                 FindingCode.STRUCTURE_UNSUPPORTED,
@@ -141,7 +159,9 @@ class DocxTextReader:
         body = document.element.body
         blocks = [
             TextBlock(text=text, page_index=0)
-            for text in DocxTextReader._body_texts(body, frozenset(), notes)
+            for text in DocxTextReader._body_texts(
+                body, frozenset(), notes, Notes(document), set()
+            )
         ]
         notes |= DocxTextReader._other_parts(document, body)
         findings = [DocxTextReader._note(code) for code in sorted(notes)]
@@ -159,10 +179,11 @@ class DocxTextReader:
         )
 
     def _read_regions(
-        self, document: Any, selected: tuple[LayoutRegion, ...]
+        self, document: Any, selected: tuple[LayoutRegion, ...], whole: bool
     ) -> TextReadResult:
-        part = str(document.part.partname).lstrip("/")
         body = document.element.body
+        references = Notes(document)
+        roots = references.roots | {str(document.part.partname).lstrip("/"): body}
         findings: list[TextReadFinding] = []
         resolved: list[tuple[LayoutRegion, Any]] = []
         for region in selected:
@@ -176,9 +197,8 @@ class DocxTextReader:
                     )
                 )
                 continue
-            element = (
-                resolve(body, location.child_indexes) if location.part == part else None
-            )
+            root = roots.get(location.part)
+            element = None if root is None else resolve(root, location.child_indexes)
             if element is None:
                 findings.append(
                     DocxTextReader._finding(
@@ -219,7 +239,7 @@ class DocxTextReader:
                 text = None
             else:
                 text = DocxTextReader._element_text(
-                    element, owners - {id(element)}, notes
+                    element, owners - {id(element)}, notes, references
                 )
             findings.extend(
                 DocxTextReader._note(code, region) for code in sorted(notes)
@@ -231,7 +251,11 @@ class DocxTextReader:
                     )
                 )
             else:
+                if element.tag in NOTES:
+                    text = text.strip()  # A space separates the note from its number.
                 blocks.append(TextBlock(text=text, page_index=0, region_id=region.id))
+        if whole and DocxTextReader._other_parts(document, body):
+            findings.append(DocxTextReader._note(FindingCode.OTHER_PARTS_UNREAD))
         incomplete = any(f.code not in DocxTextReader._INFORMATIONAL for f in findings)
         return TextReadResult(
             reader=self.name,
@@ -245,38 +269,68 @@ class DocxTextReader:
 
     @staticmethod
     def _element_text(
-        element: Any, excluded: frozenset[int], notes: set[FindingCode]
+        element: Any,
+        excluded: frozenset[int],
+        notes: set[FindingCode],
+        references: Notes,
     ) -> str | None:
         tag = element.tag
+        if tag in (f"{W}p", f"{W}tbl"):
+            found, missing = references.of(element)
+            if missing or any(id(note) not in excluded for _, _, note in found):
+                notes.add(FindingCode.OTHER_PARTS_UNREAD)
         if tag == f"{W}p":
             return paragraph_text(element, excluded, notes)
         if tag == f"{W}tbl":
             return table_text(element, excluded, notes)
         if tag in DRAWINGS:
             return alt_text(element)
-        # A body-level content control or custom-XML wrapper: its blocks, one per line.
-        texts = DocxTextReader._body_texts(element, excluded, notes)
+        # A note, or a body-level content control or custom-XML wrapper: its blocks, one per line.
+        texts = DocxTextReader._body_texts(
+            element, excluded, notes, references, {id(element)}
+        )
         return "\n".join(texts) if texts else None
 
     @staticmethod
     def _body_texts(
-        container: Any, excluded: frozenset[int], notes: set[FindingCode]
+        container: Any,
+        excluded: frozenset[int],
+        notes: set[FindingCode],
+        references: Notes,
+        read_notes: set[int],
     ) -> list[str]:
-        """Paragraph and table texts at body level, looking through wrappers."""
+        """Paragraph and table texts at body level, looking through wrappers, each with
+        its text boxes and notes after it. A note is read once, where it comes first."""
         texts: list[str] = []
         for child in container:
             tag = child.tag
             if id(child) in excluded:
                 continue
-            if tag == f"{W}p":
-                text = paragraph_text(child, excluded, notes)
-                if text.strip():
+            if tag in (f"{W}p", f"{W}tbl"):
+                boxes = text_boxes(child)
+                inside = excluded | {id(box) for box in boxes}
+                read = paragraph_text if tag == f"{W}p" else table_text
+                text = read(child, inside, notes)
+                if text is not None and text.strip():
                     texts.append(text)
-            elif tag == f"{W}tbl":
-                if (text := table_text(child, excluded, notes)) is not None:
-                    texts.append(text)
+                for box in boxes:
+                    texts += DocxTextReader._body_texts(
+                        box, excluded, notes, references, read_notes
+                    )
+                found, missing = references.of(child)
+                if missing:
+                    notes.add(FindingCode.OTHER_PARTS_UNREAD)
+                for _, _, note in found:
+                    if id(note) not in excluded and id(note) not in read_notes:
+                        read_notes.add(id(note))
+                        words = DocxTextReader._body_texts(
+                            note, excluded, notes, references, read_notes
+                        )
+                        texts.append("\n".join(words).strip())
             elif tag in WRAPPERS:
-                texts.extend(DocxTextReader._body_texts(child, excluded, notes))
+                texts += DocxTextReader._body_texts(
+                    child, excluded, notes, references, read_notes
+                )
             elif tag in UNSUPPORTED:
                 notes.add(FindingCode.UNSUPPORTED_CONTENT)
         return texts
@@ -284,9 +338,8 @@ class DocxTextReader:
     @staticmethod
     def _other_parts(document: Any, body: Any) -> set[FindingCode]:
         """Report other stories only when they hold text a caller might expect."""
-        for tag in ("footnoteReference", "endnoteReference", "commentReference"):
-            if next(body.iter(f"{W}{tag}"), None) is not None:
-                return {FindingCode.OTHER_PARTS_UNREAD}
+        if next(body.iter(f"{W}commentReference"), None) is not None:
+            return {FindingCode.OTHER_PARTS_UNREAD}
         related = document.part.related_parts
         for reference in body.iter(f"{W}headerReference", f"{W}footerReference"):
             part = related.get(reference.get(f"{R}id"))

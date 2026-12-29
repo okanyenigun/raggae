@@ -14,7 +14,7 @@ from raggae.documents.layout_analysis import (
     LayoutSurface,
     PdfPageLocation,
 )
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.text_reader import (
     CsvJsonTextReader,
     TextReader,
@@ -94,6 +94,7 @@ def test_sources_schema_protocol_and_unchanged_file(tmp_path, source_kind, keywo
             "region_id",
             "method",
             "content_format",
+            "sheet_name",
         }
     assert TextReadResult.model_validate_json(result.model_dump_json()) == result
     assert "private-password" not in result.model_dump_json()
@@ -256,13 +257,12 @@ def test_malformed_without_completed_rows_fails(source):
     assert codes(result) == ["parse_failed"]
 
 
-def test_stdlib_field_limit_is_reported_not_changed():
-    limit = csv.field_size_limit()
-    source = b"a\n1\n" + b"x" * (limit + 1) + b"\n2\n"
+def test_stdlib_field_limit_is_reported_not_changed(csv_field_limit):
+    source = b"a\n1\n" + b"x" * (csv_field_limit + 1) + b"\n2\n"
     result = CsvJsonTextReader().read(source)
     assert result.outcome == "partial" and values(result) == [{"a": "1"}]
     assert codes(result) == ["field_too_large"]
-    assert csv.field_size_limit() == limit
+    assert csv.field_size_limit() == csv_field_limit
 
 
 @pytest.mark.parametrize(
@@ -331,7 +331,7 @@ def test_missing_and_nonregular_files_are_not_opened(tmp_path, monkeypatch):
     assert reader.read(tmp_path / "pipe").outcome == "failed"
 
 
-@pytest.mark.parametrize("selection", [None, ("first",), ["second", "first"]])
+@pytest.mark.parametrize("selection", [("first",), ["second", "first"]])
 def test_layout_rejection_precedes_io(tmp_path, monkeypatch, layout, selection):
     monkeypatch.setattr(
         type(tmp_path), "stat", lambda *a, **k: pytest.fail("must not stat")
@@ -343,7 +343,7 @@ def test_layout_rejection_precedes_io(tmp_path, monkeypatch, layout, selection):
         tmp_path / "missing.csv", layout=layout, region_ids=selection
     )
     assert result.outcome == "failed" and not result.blocks
-    expected = ("first", "second") if selection is None else tuple(selection)
+    expected = tuple(selection)
     assert tuple(f.region_id for f in result.findings) == expected
     assert set(codes(result)) == {"selection_unsupported"}
     assert result.findings[0].message == (

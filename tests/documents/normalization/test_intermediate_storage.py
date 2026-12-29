@@ -9,15 +9,11 @@ import pikepdf
 import pytest
 
 from raggae.documents.normalization import (
-    Artifact,
     CsvFormulaSanitizer,
     DocumentNormalizer,
     DocumentToHtmlConverter,
-    HtmlActiveContentSanitizer,
-    HtmlMetadataSanitizer,
     ImageMetadataSanitizer,
     LibreOfficeToPdfConverter,
-    NormalizationRequest,
     NormalizationResult,
     OoxmlActiveContentSanitizer,
     OoxmlMetadataSanitizer,
@@ -28,9 +24,9 @@ from raggae.documents.normalization import (
     StrictTextEncodingNormalizer,
 )
 
-from .test_coordinator import WorkerReport
+from .helpers import source_bytes
+from .test_coordinator import Call, WorkerReport
 from .test_image_orientation import encoded as encoded_image
-from .test_keyword_arguments import fake_native_tools
 from .test_ooxml_active_content import package, parts
 
 
@@ -42,12 +38,16 @@ class StorageWorker:
         self.outcome = outcome
         self.error = error
         self.before = before
-        self.requests = []
+        self.calls = []
 
-    def normalize(self, request: NormalizationRequest) -> NormalizationResult[WorkerReport]:
-        self.requests.append(request)
+    async def normalize_async(self, source, *, output_path=None, **options) -> NormalizationResult[WorkerReport]:
+        return self.normalize(source, output_path=output_path, **options)
+
+    def normalize(self, source, *, output_path=None, **options) -> NormalizationResult[WorkerReport]:
+        call = Call(source, output_path, options)
+        self.calls.append(call)
         if self.before is not None:
-            self.before(request)
+            self.before(call)
 
         def transform(source, output):
             output.write(source.read() + b"!")
@@ -55,10 +55,7 @@ class StorageWorker:
                 raise self.error
             return WorkerReport(outcome=self.outcome, label=self.name)
 
-        report, artifact = SharedInputOutputHandler().execute(
-            source=request.source, output_path=request.output_path, transform=transform,
-        )
-        return NormalizationResult(report=report, artifact=artifact)
+        return SharedInputOutputHandler().execute(source=source, output_path=output_path, transform=transform)
 
 
 @pytest.mark.parametrize("mode", ["memory", "folder", "overrides"])
@@ -75,33 +72,25 @@ def test_storage_modes_follow_artifacts_and_save_only_changes(
     folder.mkdir()
     original = tmp_path / "original.bin"
     original.write_bytes(b"original")
-    request = NormalizationRequest(
-        source=Artifact(path=original, password="secret") if file_source else Artifact(data=b"original", password="secret"),
-        output_path=tmp_path / "final.bin" if final_file else None,
-        declared_encoding="cp1252", source_format="custom",
-    )
+    request = dict(source=original if file_source else b"original", password="secret", output_path=tmp_path / "final.bin" if final_file else None, declared_encoding="cp1252", source_format="custom")
     workers = tuple(StorageWorker("same", outcome) for outcome in outcomes)
     overrides = (tmp_path / "first.bin", None) if mode == "overrides" else None
     result = DocumentNormalizer(
         workers=workers,
         intermediate_dir=folder if mode == "folder" else None,
         step_output_paths=overrides,
-    ).normalize(request)
+    ).normalize(**request)
 
     changes = outcomes.count("changed")
     assert result.outcome == ("changed" if changes else "no_change")
-    assert result.artifact.read_bytes() == b"original" + b"!" * changes
-    assert request.source.read_bytes() == original.read_bytes() == b"original"
+    assert result.read_bytes() == b"original" + b"!" * changes
+    assert original.read_bytes() == b"original"
     assert "secret" not in result.report.model_dump_json()
-    assert workers[0].requests[0] is not request
-    assert workers[1].requests[0].source.read_bytes() == b"original" + (b"!" if outcomes[0] == "changed" else b"")
+    assert source_bytes(workers[1].calls[0].source) == b"original" + (b"!" if outcomes[0] == "changed" else b"")
     for worker in workers:
-        assert worker.requests[0].declared_encoding == "cp1252"
-        assert worker.requests[0].source_format == "custom"
-        assert worker.requests[0].output_path != request.output_path or request.output_path is None
-    assert workers[0].requests[0].source.password == "secret"
-    assert workers[1].requests[0].source.password == (None if outcomes[0] == "changed" else "secret")
-    assert result.artifact.password == (None if changes else "secret")
+        # A custom worker takes no password or encodings, and never the final destination.
+        assert worker.calls[0].options == {}
+        assert worker.calls[0].output_path != request["output_path"] or request["output_path"] is None
     for index, step in enumerate(result.report.steps):
         saved = outcomes[index] == "changed" and (mode == "folder" or (mode == "overrides" and index == 0))
         assert (step.output_path is not None) == saved
@@ -112,16 +101,16 @@ def test_storage_modes_follow_artifacts_and_save_only_changes(
     assert len(list(folder.iterdir())) == (1 if mode == "folder" and changes else 0)
     assert (tmp_path / "final.bin").exists() == (final_file and bool(changes))
     if not changes:
-        assert result.artifact is request.source
+        assert (result.path, result.data) == ((original, None) if file_source else (None, b"original"))
     elif final_file:
-        assert result.artifact.path == request.output_path
+        assert result.path == request["output_path"]
     elif mode == "folder":
         last_changed = max(index for index, outcome in enumerate(outcomes) if outcome == "changed")
-        assert result.artifact.path == result.report.steps[last_changed].output_path
+        assert result.path == result.report.steps[last_changed].output_path
     elif mode == "overrides" and outcomes == ("changed", "no_change"):
-        assert result.artifact.path == overrides[0]
+        assert result.path == overrides[0]
     else:
-        assert result.artifact.path is None
+        assert result.path is None
     assert not list(tmp_path.rglob("*.part"))
 
 
@@ -142,7 +131,7 @@ def test_real_automatic_html_chain_has_readable_named_copies(tmp_path):
     assert paths[0].read_text(encoding="utf-8") == text
     assert paths[1].read_text(encoding="utf-8") == '<meta name="author" content="Alice"><p>Café</p>'
     assert paths[2].read_text(encoding="utf-8") == "<p>Café</p>"
-    assert result.artifact.path == final
+    assert result.path == final
     assert final.read_bytes() == paths[-1].read_bytes()
     assert source.read_bytes() == original
     assert [step["output_path"] for step in json.loads(result.report.model_dump_json())["steps"]] == list(map(str, paths))
@@ -155,7 +144,7 @@ def test_automatic_csv_skips_unchanged_encoding_copy(tmp_path):
     first, second = result.report.steps
     assert first.output_path is None
     assert second.output_path.name == "02-csv_formula.csv"
-    assert result.artifact.path == second.output_path
+    assert result.path == second.output_path
     assert second.output_path.read_bytes() == b"value\n'=1+1\n"
     assert list(second.output_path.parent.iterdir()) == [second.output_path]
 
@@ -171,8 +160,8 @@ def test_complete_override_list_takes_precedence_over_folder(tmp_path):
         source_format="html", declared_encoding="cp1252", output_path=None,
     )
     assert [step.output_path for step in result.report.steps] == [first, None, None]
-    assert result.artifact.path is None
-    assert result.artifact.data == "<p>Café</p>".encode("utf-8")
+    assert result.path is None
+    assert result.data == "<p>Café</p>".encode("utf-8")
     assert first.exists() and not ignored_folder.exists()
     assert not (tmp_path / "caller-mutated.html").exists()
 
@@ -204,11 +193,11 @@ def test_failed_steps_keep_only_completed_copies(failure_index, exception, tmp_p
         assert caught.value is error
     else:
         result = normalizer.normalize(source=b"original", output_path=tmp_path / "final.bin")
-        assert result.outcome == "failed" and result.artifact is None
+        assert result.outcome == "failed" and result.data is result.path is None
         assert len(result.report.steps) == failure_index + 1
         assert result.report.steps[-1].output_path is None
         assert all(step.output_path.exists() for step in result.report.steps[:-1])
-    assert all(not worker.requests for worker in workers[failure_index + 1:])
+    assert all(not worker.calls for worker in workers[failure_index + 1:])
     runs = list(tmp_path.glob("run-*"))
     assert len(runs) == bool(failure_index)
     assert len(list(tmp_path.rglob("*.bin"))) == failure_index
@@ -229,7 +218,7 @@ def test_folder_parent_must_exist(tmp_path):
     missing = tmp_path / "absent"
     with pytest.raises(FileNotFoundError):
         DocumentNormalizer(workers=(worker,), intermediate_dir=missing).normalize(source=b"original", output_path=None)
-    assert not worker.requests and not missing.exists()
+    assert not worker.calls and not missing.exists()
 
 
 @pytest.mark.parametrize("invalid", ["", "   ", 123, b"folder", False])
@@ -259,7 +248,7 @@ def test_wrong_override_count_is_rejected_before_any_output(automatic, paths, tm
             workers=None if automatic else workers, intermediate_dir=tmp_path,
             step_output_paths=paths,
         ).normalize(source=b"<p>text</p>", source_format="html", output_path=None)
-    assert all(not worker.requests for worker in workers)
+    assert all(not worker.calls for worker in workers)
     assert list(tmp_path.iterdir()) == []
 
 
@@ -288,7 +277,7 @@ def test_destination_aliases_are_rejected_before_workers(collision, tmp_path):
         DocumentNormalizer(workers=workers, step_output_paths=(destination, other)).normalize(
             source=source, output_path=final,
         )
-    assert all(not worker.requests for worker in workers)
+    assert all(not worker.calls for worker in workers)
     assert source.read_bytes() == b"original" and not destination.exists()
 
 
@@ -314,7 +303,7 @@ def test_invalid_destinations_are_checked_before_workers(kind, tmp_path):
         DocumentNormalizer(workers=workers, step_output_paths=(tmp_path / "first.bin", second)).normalize(
             source=b"original", output_path=None,
         )
-    assert all(not worker.requests for worker in workers)
+    assert all(not worker.calls for worker in workers)
     assert not (tmp_path / "first.bin").exists()
     if kind == "existing":
         assert second.read_bytes() == b"KEEP"
@@ -332,8 +321,8 @@ def test_reused_coordinator_creates_separate_runs(concurrent, tmp_path):
             results = list(pool.map(normalize, (1, 2)))
     else:
         results = [normalize(1), normalize(2)]
-    assert results[0].artifact.path.parent != results[1].artifact.path.parent
-    assert [result.artifact.read_bytes() for result in results] == [b"value\n'=1+1\n", b"value\n'=2+1\n"]
+    assert results[0].path.parent != results[1].path.parent
+    assert [result.read_bytes() for result in results] == [b"value\n'=1+1\n", b"value\n'=2+1\n"]
     assert len(list(tmp_path.iterdir())) == 2
 
 
@@ -377,8 +366,8 @@ def test_image_conversion_and_following_pdf_worker_use_pdf_names(tmp_path):
     ).normalize(source=encoded_image(orientation=1), source_format="png", output_path=None)
     assert result.outcome == "changed"
     assert result.report.steps[0].output_path.suffix == ".pdf"
-    assert result.artifact.path.suffix == ".pdf"
-    with pikepdf.Pdf.open(BytesIO(result.artifact.read_bytes())) as actual:
+    assert result.path.suffix == ".pdf"
+    with pikepdf.Pdf.open(BytesIO(result.read_bytes())) as actual:
         assert len(actual.pages) == 1
 
 
@@ -388,8 +377,8 @@ def test_native_conversion_names_use_output_format(converter, suffix, fake_nativ
         source=b"opaque native input", source_format="docx", output_path=None,
     )
     assert result.outcome == "changed"
-    assert result.artifact.path.suffix == suffix
-    assert result.report.steps[0].output_path == result.artifact.path
+    assert result.path.suffix == suffix
+    assert result.report.steps[0].output_path == result.path
     assert len(fake_native_tools) == 1
 
 
@@ -398,15 +387,15 @@ def test_conversion_format_carries_into_later_encoding_step(fake_native_tools, t
         workers=(DocumentToHtmlConverter(), StrictTextEncodingNormalizer()), intermediate_dir=tmp_path,
     ).normalize(source=b"input", source_format="docx", target_encoding="utf-16", output_path=None)
     assert [step.output_path.suffix for step in result.report.steps] == [".html", ".html"]
-    assert "converted" in result.artifact.read_bytes().decode("utf-16")
+    assert "converted" in result.read_bytes().decode("utf-16")
 
 
 def test_unknown_text_format_uses_neutral_extension(tmp_path):
     result = DocumentNormalizer(workers=(StrictTextEncodingNormalizer(),), intermediate_dir=tmp_path).normalize(
         source=b"caf\xe9", declared_encoding="cp1252", output_path=None,
     )
-    assert result.artifact.path.suffix == ".bin"
-    assert result.artifact.read_bytes() == "café".encode()
+    assert result.path.suffix == ".bin"
+    assert result.read_bytes() == "café".encode()
 
 
 def test_destination_created_between_steps_is_not_overwritten(tmp_path):
@@ -424,8 +413,8 @@ def test_destination_created_between_steps_is_not_overwritten(tmp_path):
 
 
 def test_automatic_named_destination_race_does_not_overwrite(tmp_path):
-    def create_collision(request):
-        request.output_path.with_suffix(".bin").write_bytes(b"KEEP")
+    def create_collision(call):
+        call.output_path.with_suffix(".bin").write_bytes(b"KEEP")
 
     with pytest.raises(FileExistsError):
         DocumentNormalizer(workers=(StorageWorker(before=create_collision),), intermediate_dir=tmp_path).normalize(
@@ -457,4 +446,4 @@ def test_relative_storage_paths_are_bound_at_construction(monkeypatch, tmp_path)
     other.mkdir()
     monkeypatch.chdir(other)
     result = normalizer.normalize(source=b"value\n=1+1\n", output_path=None)
-    assert result.artifact.path.parent.parent == folder
+    assert result.path.parent.parent == folder

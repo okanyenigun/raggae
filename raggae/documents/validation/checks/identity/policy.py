@@ -18,7 +18,7 @@ class IdentityFinding(StrEnum):
 class IdentityPolicy(BaseModel):
     """Limits governing what may be opened and how it is fingerprinted."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     max_bytes: int = Field(
         default=100_000_000,

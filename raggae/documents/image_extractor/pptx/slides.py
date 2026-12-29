@@ -1,5 +1,6 @@
 """Pictures on PowerPoint slides, with python-pptx."""
 
+import asyncio
 from collections.abc import Sequence
 from io import BytesIO
 from pathlib import Path
@@ -32,7 +33,8 @@ from ...layout_analysis.models import (
     LayoutRegion,
     PptxShapeLocation,
 )
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact
+from ...shared.pptx_text import kind as shape_kind
 from ...shared.sources import as_artifact
 
 # Graphic-frame contents that look like figures but are not stored pictures.
@@ -91,6 +93,18 @@ class PptxImageExtractor:
     @property
     def name(self) -> str:
         return "image_extractor_pptx"
+
+    async def extract_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> ImageExtractResult:
+        """``extract``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.extract, source, layout=layout, region_ids=region_ids
+        )
 
     def extract(
         self,
@@ -262,14 +276,12 @@ class PptxImageExtractor:
         shapes: Any, path: tuple[int, ...] = ()
     ) -> list[tuple[tuple[int, ...], Any]]:
         """Every shape, entering groups, in storage order, with its path of indexes."""
-        from pptx.enum.shapes import MSO_SHAPE_TYPE
-
         found: list[tuple[tuple[int, ...], Any]] = []
         pending = [(path + (index,), shape) for index, shape in enumerate(shapes)][::-1]
         while pending:
             where, shape = pending.pop()
             found.append((where, shape))
-            if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+            if shape_kind(shape) == "group":
                 pending.extend(
                     [
                         (where + (index,), child)
@@ -288,11 +300,9 @@ class PptxImageExtractor:
 
     @staticmethod
     def _resolve(shapes: Any, path: Sequence[int]) -> Any:
-        from pptx.enum.shapes import MSO_SHAPE_TYPE
-
         shape = None
         for depth, index in enumerate(path):
-            if depth and (shape is None or shape.shape_type != MSO_SHAPE_TYPE.GROUP):
+            if depth and (shape is None or shape_kind(shape) != "group"):
                 return None
             members = list(shapes if shape is None else shape.shapes)
             if index >= len(members):

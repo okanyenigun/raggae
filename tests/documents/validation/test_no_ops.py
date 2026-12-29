@@ -1,3 +1,4 @@
+import asyncio
 import os
 from pathlib import Path
 import zipfile
@@ -89,3 +90,9 @@ def test_no_op_repeated_calls_produce_independent_empty_outcomes(no_io, factory,
     with pytest.raises(TypeError):
         first.facts["invented"] = True
     assert dict(second.facts) == {}
+
+
+@pytest.mark.parametrize("factory,policy,shape", NO_OPS)
+def test_check_async_awaits_without_io_or_a_thread(no_io, monkeypatch, forbidden_operation, factory, policy, shape):
+    monkeypatch.setattr(asyncio, "to_thread", forbidden_operation)
+    assert_empty(asyncio.run(factory().check_async(**arguments(shape, no_io))))

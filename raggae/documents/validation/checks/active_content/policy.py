@@ -31,7 +31,7 @@ class ActiveContentFinding(StrEnum):
 class ActiveContentPolicy(BaseModel):
     """Which outbound references are unremarkable enough not to report."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     allowed_reference_hosts: frozenset[str] = Field(
         default=frozenset(),

@@ -6,15 +6,15 @@ from io import BytesIO
 from pathlib import Path
 
 import pytest
+
+from tests.documents.normalization.helpers import source_bytes
 from pydantic import ValidationError
 
 from raggae.documents.normalization import (
-    Artifact,
     NormalizationWorker,
     DocumentToHtmlFinding,
     DocumentToHtmlIssue,
     DocumentToHtmlReport,
-    NormalizationRequest,
     NormalizationResult,
     DocumentToHtmlConverter,
 )
@@ -35,7 +35,7 @@ def fake_engine(monkeypatch):
 
     def run(args, **kwargs):
         source, output = native_paths(args)
-        calls.append((args, kwargs, source.read_bytes()))
+        calls.append((args, kwargs, source_bytes(source)))
         output.write_bytes(HTML)
         return subprocess.CompletedProcess(args, 0)
 
@@ -44,24 +44,22 @@ def fake_engine(monkeypatch):
 
 
 @pytest.mark.parametrize("source_format", ["docx", "odt", "rtf", "epub", "markdown", "md"])
-@pytest.mark.parametrize("source_kind", ["bytes", "path", "artifact"])
+@pytest.mark.parametrize("source_kind", ["bytes", "path"])
 @pytest.mark.parametrize("disk", [False, True])
 def test_declared_routes_share_input_output_contract(source_format, source_kind, disk, fake_engine, tmp_path):
     source = SOURCE
     if source_kind == "path":
         source = tmp_path / "name; not-its-declared-format.bin"
         source.write_bytes(SOURCE)
-    elif source_kind == "artifact":
-        source = Artifact(data=SOURCE)
     destination = tmp_path / "result.html" if disk else None
-    request = NormalizationRequest(source=source, output_path=destination)
+    request = dict(source=source, output_path=destination)
     worker = DocumentToHtmlConverter(source_format, timeout_seconds=17)
-    result = worker.normalize(request)
+    result = worker.normalize(**request)
     assert type(result) is NormalizationResult
     assert result.outcome == "changed"
-    assert result.artifact.read_bytes() == HTML
-    assert result.artifact.path == destination
-    assert request.source.read_bytes() == SOURCE
+    assert result.read_bytes() == HTML
+    assert result.path == destination
+    assert source_bytes(request["source"]) == SOURCE
     assert result.report.output_size_bytes == len(HTML)
     assert result.report.source_format == ("markdown" if source_format == "md" else source_format)
     assert result.report.issues == ()
@@ -91,8 +89,8 @@ def test_missing_dependency_safe_failure(monkeypatch, tmp_path):
         pytest.fail("missing dependency must not start a process")
 
     monkeypatch.setattr(pandoc.subprocess, "run", forbidden)
-    result = DocumentToHtmlConverter().normalize(NormalizationRequest(source=SOURCE, output_path=tmp_path / "result.html"))
-    assert result.artifact is None
+    result = DocumentToHtmlConverter().normalize(source=SOURCE, output_path=tmp_path / "result.html")
+    assert result.data is result.path is None
     assert result.outcome == "failed"
     assert result.report.source_format == "docx"
     assert result.report.output_size_bytes is None
@@ -128,8 +126,8 @@ def test_native_failures_discard_output_and_cleanup(failure, fake_engine, monkey
         return subprocess.CompletedProcess(args, 0)
 
     monkeypatch.setattr(pandoc.subprocess, "run", run)
-    result = DocumentToHtmlConverter("md").normalize(NormalizationRequest(source=SOURCE, output_path=tmp_path / "result.html"))
-    assert result.artifact is None
+    result = DocumentToHtmlConverter("md").normalize(source=SOURCE, output_path=tmp_path / "result.html")
+    assert result.data is result.path is None
     expected = {
         "timeout": DocumentToHtmlFinding.TIMEOUT,
         "start": DocumentToHtmlFinding.DEPENDENCY_UNAVAILABLE,
@@ -152,7 +150,7 @@ def test_relative_executable_resolved_before_changing_directory(fake_engine, mon
         return "./tools/pandoc"
 
     monkeypatch.setattr(pandoc.shutil, "which", which)
-    result = DocumentToHtmlConverter("md", executable=Path("tools/pandoc")).normalize(NormalizationRequest(source=SOURCE, output_path=None))
+    result = DocumentToHtmlConverter("md", executable=Path("tools/pandoc")).normalize(source=SOURCE, output_path=None)
     assert result.outcome == "changed"
     assert captured == ["tools/pandoc"]
     assert Path(fake_engine[0][0][0]).is_absolute()
@@ -212,7 +210,7 @@ def test_publish_error_cleans_both_scratch_areas(fake_engine, monkeypatch, tmp_p
 
     monkeypatch.setattr(io.os, "link", broken_link)
     with pytest.raises(OSError, match="publish error"):
-        DocumentToHtmlConverter("md").normalize(NormalizationRequest(source=SOURCE, output_path=tmp_path / "result.html"))
+        DocumentToHtmlConverter("md").normalize(source=SOURCE, output_path=tmp_path / "result.html")
     assert not Path(fake_engine[0][1]["cwd"]).exists()
     assert not list(tmp_path.iterdir())
 
@@ -225,8 +223,8 @@ def test_existing_destination_not_overwritten(same_source, fake_engine, tmp_path
     if not same_source:
         destination.write_bytes(b"existing")
     with pytest.raises(FileExistsError):
-        DocumentToHtmlConverter("md").normalize(NormalizationRequest(source=source, output_path=destination))
-    assert source.read_bytes() == SOURCE
+        DocumentToHtmlConverter("md").normalize(source=source, output_path=destination)
+    assert source_bytes(source) == SOURCE
     assert destination.read_bytes() == (SOURCE if same_source else b"existing")
     assert fake_engine == []
     assert not list(tmp_path.glob(".raggae-*.part"))
@@ -235,8 +233,8 @@ def test_existing_destination_not_overwritten(same_source, fake_engine, tmp_path
 def test_repeated_calls_do_not_share_scratch(fake_engine):
     worker = DocumentToHtmlConverter("md")
     for _ in range(2):
-        result = worker.normalize(NormalizationRequest(source=SOURCE, output_path=None))
-        assert result.artifact.read_bytes() == HTML
+        result = worker.normalize(source=SOURCE, output_path=None)
+        assert result.read_bytes() == HTML
     assert fake_engine[0][1]["cwd"] != fake_engine[1][1]["cwd"]
     assert all(not call[1]["cwd"].exists() for call in fake_engine)
 
@@ -247,9 +245,9 @@ def test_contract_and_unused_settings(fake_engine):
     assert worker.name == "normalization_document_to_html"
     assert not hasattr(worker, "implementation")
     assert not hasattr(worker, "version")
-    with pytest.raises(TypeError, match="NormalizationRequest"):
+    with pytest.raises(TypeError, match="source must be a path"):
         worker.normalize({})
-    result = worker.normalize(NormalizationRequest(source=Artifact(data=SOURCE, password="unused-secret"), output_path=None,  declared_encoding="ascii"))
+    result = worker.normalize(source=SOURCE, output_path=None)
     assert result.outcome == "changed"
     assert "unused-secret" not in repr(result)
 
@@ -345,34 +343,31 @@ def test_real_pandoc_all_routes(source_format, real_pandoc, tmp_path):
             timeout=30, check=True,
         )
         source = path.read_bytes()
-    result = DocumentToHtmlConverter(source_format, executable=real_pandoc).normalize(
-        NormalizationRequest(source=source, output_path=None)
+    result = DocumentToHtmlConverter(source_format, executable=real_pandoc).normalize(source=source, output_path=None
     )
     assert result.outcome == "changed", result.report
-    html = result.artifact.read_bytes().decode("utf-8")
+    html = result.read_bytes().decode("utf-8")
     assert "<!DOCTYPE html>" in html
     assert "<html" in html
     assert "Report" in html
     assert "An example document." in html
-    assert result.report.output_size_bytes == len(result.artifact.read_bytes())
+    assert result.report.output_size_bytes == len(result.read_bytes())
 
 
 def test_real_pandoc_unicode_tables_and_raw_html(real_pandoc):
     source = '# Caf\u00e9\n\n| Item | Price |\n|---|---|\n| Th\u00e9 | 3 |\n\n<script>alert("unsafe")</script>\n'.encode("utf-8")
-    result = DocumentToHtmlConverter("md", executable=real_pandoc).normalize(
-        NormalizationRequest(source=source, output_path=None)
+    result = DocumentToHtmlConverter("md", executable=real_pandoc).normalize(source=source, output_path=None
     )
     assert result.outcome == "changed"
-    html = result.artifact.read_bytes().decode("utf-8")
+    html = result.read_bytes().decode("utf-8")
     assert "Caf\u00e9" in html and "Th\u00e9" in html
     assert "<table>" in html
     assert '<script>alert("unsafe")</script>' in html
 
 
 def test_real_pandoc_malformed_docx_rejected(real_pandoc, tmp_path):
-    result = DocumentToHtmlConverter("docx", executable=real_pandoc).normalize(
-        NormalizationRequest(source=b"not a DOCX archive", output_path=tmp_path / "result.html")
+    result = DocumentToHtmlConverter("docx", executable=real_pandoc).normalize(source=b"not a DOCX archive", output_path=tmp_path / "result.html"
     )
-    assert result.artifact is None
+    assert result.data is result.path is None
     assert result.report.issues[0].code == DocumentToHtmlFinding.CONVERSION_FAILED
     assert not list(tmp_path.iterdir())

@@ -108,36 +108,3 @@ TWO_LINES = (
     + text(35, 265, "Second line")
     + text(155, 285, "Other")
 )
-
-
-def shipments(merged=False):
-    """An A4 page with a heading and a ruled 4 × 3 table, the kind Docling's layout
-    model recognizes. ``merged`` merges the first header cell across two columns."""
-    rows = [
-        ["Item", "Qty", "Cost"],
-        ["Shipping labels", "90", "45"],
-        ["Packing tape", "18", "12"],
-        ["Bubble wrap", "40", "30"],
-    ]
-    if merged:
-        rows[0] = ["Item and quantity", "", "Cost"]
-    left, top, column, height = 72, 200, 140, 26
-
-    def at(size, x, y, words):
-        return text(x, 842 - y, words, size)
-
-    content = at(22, 72, 90, "Quarterly shipments") + at(
-        11, 72, 140, "Totals by item for the quarter."
-    )
-    for r, row in enumerate(rows):
-        for c, value in enumerate(row):
-            if value:
-                content += at(11, left + c * column + 8, top + r * height + 17, value)
-    for r in range(len(rows) + 1):
-        y = 842 - (top + r * height)
-        content += f"0.8 w {left} {y} m {left + 3 * column} {y} l S\n".encode()
-    for c in range(4):
-        x = left + c * column
-        start = 842 - top - (height if merged and c == 1 else 0)
-        content += f"0.8 w {x} {start} m {x} {842 - (top + len(rows) * height)} l S\n".encode()
-    return content

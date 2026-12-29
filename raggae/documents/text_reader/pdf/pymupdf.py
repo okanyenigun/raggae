@@ -4,6 +4,7 @@ PyMuPDF is licensed AGPL-3.0 or under an Artifex commercial licence; it is
 installed only through the opt-in ``raggae[text-pymupdf]`` extra.
 """
 
+import asyncio
 import warnings
 from collections.abc import Sequence
 from io import BytesIO
@@ -11,7 +12,14 @@ from math import isclose
 from pathlib import Path
 from stat import S_ISREG
 from typing import Any
-from .geometry import Box, displayed_size, inside, pdf_box, user_unit, visible_crop
+from ...shared.pdf_geometry import (
+    Box,
+    displayed_size,
+    inside,
+    pdf_box,
+    user_unit,
+    visible_crop,
+)
 from ..models import (
     FindingCode,
     TextBlock,
@@ -19,14 +27,14 @@ from ..models import (
     TextReadMethod,
     TextReadResult,
 )
-from ..utils.sources import as_artifact, failure, nothing_selected, select_regions
+from ..utils.sources import as_artifact, failure, nothing_selected, select_text_regions
 from ...layout_analysis.models import (
     LayoutAnalysisResult,
     LayoutRegion,
     LayoutSurface,
     PdfPageLocation,
 )
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact, password_message
 
 
 class PyMuPdfTextReader:
@@ -62,6 +70,18 @@ class PyMuPdfTextReader:
         down), multiplied by ``/UserUnit`` (``unit``) as PyMuPDF reports them."""
         return page.get_text("rawdict")["blocks"]
 
+    async def read_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TextReadResult:
+        """``read``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.read, source, layout=layout, region_ids=region_ids
+        )
+
     def read(
         self,
         source: Path | str | bytes | Artifact,
@@ -70,7 +90,7 @@ class PyMuPdfTextReader:
         region_ids: Sequence[str] | None = None,
     ) -> TextReadResult:
         artifact = as_artifact(source)
-        selected = select_regions(layout, region_ids)
+        selected = select_text_regions(layout, region_ids)
         if selected == ():
             return nothing_selected(self.name)
         try:
@@ -115,9 +135,7 @@ class PyMuPdfTextReader:
                     if password
                     else FindingCode.PASSWORD_REQUIRED
                 )
-                return self._failure(
-                    code, "PDF could not be opened with the supplied password."
-                )
+                return self._failure(code, password_message(password))
             try:
                 # Raw page boxes and /UserUnit, read from the same file.
                 with warnings.catch_warnings():

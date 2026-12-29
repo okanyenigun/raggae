@@ -5,11 +5,11 @@ import zipfile
 from xml.etree import ElementTree as ET
 
 import pytest
+
+from tests.documents.normalization.helpers import source_bytes
 from pydantic import ValidationError
 
 from raggae.documents.normalization import (
-    Artifact,
-    NormalizationRequest,
     NormalizationResult,
     OoxmlMetadataFinding,
     OoxmlMetadataIssue,
@@ -78,7 +78,7 @@ def package(payloads, *, compression=zipfile.ZIP_DEFLATED):
 
 
 @pytest.mark.parametrize("family", ["docx", "xlsx", "pptx"])
-@pytest.mark.parametrize("source_kind", ["bytes", "path", "artifact"])
+@pytest.mark.parametrize("source_kind", ["bytes", "path"])
 @pytest.mark.parametrize("disk", [False, True])
 def test_properties_and_references_removed_without_changing_other_parts(family, source_kind, disk, tmp_path):
     payloads = parts(family)
@@ -88,18 +88,16 @@ def test_properties_and_references_removed_without_changing_other_parts(family, 
         path = tmp_path / "original.bin"
         path.write_bytes(original)
         source = str(path)
-    elif source_kind == "artifact":
-        source = Artifact(data=original)
     destination = tmp_path / "clean.bin" if disk else None
-    request = NormalizationRequest(source=source, output_path=destination)
-    result = OoxmlMetadataSanitizer().normalize(request)
+    request = dict(source=source, output_path=destination)
+    result = OoxmlMetadataSanitizer().normalize(**request)
     assert type(result) is NormalizationResult
     assert result.outcome == "changed"
     assert result.report.document_format == family
     assert result.report.removed_parts == PROPERTIES
-    assert request.source.read_bytes() == original
-    assert result.artifact.path == destination
-    with zipfile.ZipFile(BytesIO(result.artifact.read_bytes())) as archive:
+    assert source_bytes(request["source"]) == original
+    assert result.path == destination
+    with zipfile.ZipFile(BytesIO(result.read_bytes())) as archive:
         assert archive.testzip() is None
         assert archive.comment == b"Keep ZIP comment"
         for name, data in payloads.items():
@@ -125,16 +123,16 @@ def test_properties_and_references_removed_without_changing_other_parts(family, 
     PROPERTIES[:2], PROPERTIES[1:], (PROPERTIES[0], PROPERTIES[2]),
 ])
 def test_each_subset_reported(properties):
-    result = OoxmlMetadataSanitizer().normalize(NormalizationRequest(source=package(parts(properties=properties)), output_path=None))
+    result = OoxmlMetadataSanitizer().normalize(source=package(parts(properties=properties)), output_path=None)
     assert result.report.removed_parts == properties
 
 
 @pytest.mark.parametrize("family", ["docx", "xlsx", "pptx"])
 def test_no_standard_properties_returns_exact_original(family, tmp_path):
-    artifact = Artifact(data=package(parts(family, properties=())))
-    result = OoxmlMetadataSanitizer().normalize(NormalizationRequest(source=artifact, output_path=tmp_path / "unused"))
+    artifact = package(parts(family, properties=()))
+    result = OoxmlMetadataSanitizer().normalize(source=artifact, output_path=tmp_path / "unused")
     assert result.outcome == "no_change"
-    assert result.artifact is artifact
+    assert result.data is artifact
     assert result.report.removed_parts == ()
     assert not list(tmp_path.iterdir())
 
@@ -146,8 +144,8 @@ def test_relative_absolute_and_encoded_relationship_targets(target):
         {"Id": "remove", "Type": OFFICE + "properties", "Target": target},
         {"Id": "keep", "Type": OFFICE + "properties", "Target": "vendor/docProps/core.xml"},
     )
-    result = OoxmlMetadataSanitizer().normalize(NormalizationRequest(source=package(payloads), output_path=None))
-    with zipfile.ZipFile(BytesIO(result.artifact.read_bytes())) as archive:
+    result = OoxmlMetadataSanitizer().normalize(source=package(payloads), output_path=None)
+    with zipfile.ZipFile(BytesIO(result.read_bytes())) as archive:
         root = ET.fromstring(archive.read("word/_rels/settings.xml.rels"))
         assert [item.get("Id") for item in root] == ["keep"]
 
@@ -161,8 +159,8 @@ def test_property_part_relationships_and_encoded_overrides_removed():
             item.set("PartName", "/docProps/core%2Exml")
     ET.SubElement(root, f"{{{CT}}}Override", PartName="/docProps/_rels/core.xml.rels", ContentType="application/xml")
     payloads["[Content_Types].xml"] = ET.tostring(root)
-    result = OoxmlMetadataSanitizer().normalize(NormalizationRequest(source=package(payloads), output_path=None))
-    with zipfile.ZipFile(BytesIO(result.artifact.read_bytes())) as archive:
+    result = OoxmlMetadataSanitizer().normalize(source=package(payloads), output_path=None)
+    with zipfile.ZipFile(BytesIO(result.read_bytes())) as archive:
         assert "docProps/_rels/core.xml.rels" not in archive.namelist()
         types = ET.fromstring(archive.read("[Content_Types].xml"))
         assert all("core" not in item.get("PartName", "") for item in types)
@@ -171,32 +169,32 @@ def test_property_part_relationships_and_encoded_overrides_removed():
 def test_property_payload_not_parsed_when_whole_part_is_removed():
     payloads = parts(properties=(PROPERTIES[0],))
     payloads[PROPERTIES[0]] = b"broken property XML"
-    result = OoxmlMetadataSanitizer().normalize(NormalizationRequest(source=package(payloads), output_path=None))
+    result = OoxmlMetadataSanitizer().normalize(source=package(payloads), output_path=None)
     assert result.outcome == "changed"
     assert result.report.removed_parts == (PROPERTIES[0],)
 
 
 def test_idempotence_and_shared_settings_ignored():
     worker = OoxmlMetadataSanitizer()
-    first = worker.normalize(NormalizationRequest(source=Artifact(data=package(parts()), password="unused-secret"), output_path=None,  declared_encoding="ascii"))
-    second = worker.normalize(NormalizationRequest(source=first.artifact, output_path=None))
+    first = worker.normalize(source=package(parts()), output_path=None)
+    second = worker.normalize(source=first.data, output_path=None)
     assert second.outcome == "no_change"
-    assert second.artifact is first.artifact
+    assert second.data is first.data
     assert "unused-secret" not in repr(first)
 
 
 @pytest.mark.parametrize("data", [b"", b"not a ZIP", b"PK\x03\x04invalid"])
 def test_invalid_zip_failed_without_output(data, tmp_path):
-    result = OoxmlMetadataSanitizer().normalize(NormalizationRequest(source=data, output_path=tmp_path / "output"))
-    assert result.artifact is None
+    result = OoxmlMetadataSanitizer().normalize(source=data, output_path=tmp_path / "output")
+    assert result.data is result.path is None
     assert result.report.issues[0].code == OoxmlMetadataFinding.DECODE_FAILED
     assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("payloads", [{"readme.txt": b"hello"}, {"[Content_Types].xml": f'<Types xmlns="{CT}"/>'.encode()}])
 def test_unsupported_zip_is_not_document(payloads):
-    result = OoxmlMetadataSanitizer().normalize(NormalizationRequest(source=package(payloads), output_path=None))
-    assert result.artifact is None
+    result = OoxmlMetadataSanitizer().normalize(source=package(payloads), output_path=None)
+    assert result.data is result.path is None
     assert result.report.issues[0].code == OoxmlMetadataFinding.UNSUPPORTED_FORMAT
 
 
@@ -207,8 +205,8 @@ def test_unsupported_zip_is_not_document(payloads):
 def test_malformed_control_xml_is_decode_failure(name, data, tmp_path):
     payloads = parts()
     payloads[name] = data
-    result = OoxmlMetadataSanitizer().normalize(NormalizationRequest(source=package(payloads), output_path=tmp_path / "output"))
-    assert result.artifact is None
+    result = OoxmlMetadataSanitizer().normalize(source=package(payloads), output_path=tmp_path / "output")
+    assert result.data is result.path is None
     assert result.report.issues[0].code == OoxmlMetadataFinding.DECODE_FAILED
     assert not list(tmp_path.iterdir())
 
@@ -221,8 +219,8 @@ def test_duplicate_parts_rejected():
             with pytest.warns(UserWarning, match="Duplicate name"):
                 archive.writestr(PROPERTIES[0], b"second copy")
         data = output.getvalue()
-    result = OoxmlMetadataSanitizer().normalize(NormalizationRequest(source=data, output_path=None))
-    assert result.artifact is None
+    result = OoxmlMetadataSanitizer().normalize(source=data, output_path=None)
+    assert result.data is result.path is None
     assert result.report.issues[0].code == OoxmlMetadataFinding.DECODE_FAILED
 
 
@@ -232,8 +230,8 @@ def test_crc_checked_even_for_removed_metadata():
     data = package(payloads, compression=zipfile.ZIP_STORED)
     index = data.index(b"MUST_CHECK_CRC")
     data = data[:index] + b"X" + data[index + 1:]
-    result = OoxmlMetadataSanitizer().normalize(NormalizationRequest(source=data, output_path=None))
-    assert result.artifact is None
+    result = OoxmlMetadataSanitizer().normalize(source=data, output_path=None)
+    assert result.data is result.path is None
     assert result.report.issues[0].code == OoxmlMetadataFinding.DECODE_FAILED
 
 
@@ -246,14 +244,14 @@ def test_partial_output_failure_cleanup(error, monkeypatch, tmp_path):
         raise error
 
     monkeypatch.setattr(zipfile.ZipFile, "writestr", broken_write)
-    request = NormalizationRequest(source=data, output_path=tmp_path / "output")
+    request = dict(source=data, output_path=tmp_path / "output")
     if isinstance(error, OSError):
         with pytest.raises(OSError) as caught:
-            OoxmlMetadataSanitizer().normalize(request)
+            OoxmlMetadataSanitizer().normalize(**request)
         assert caught.value is error
     else:
-        result = OoxmlMetadataSanitizer().normalize(request)
-        assert result.artifact is None
+        result = OoxmlMetadataSanitizer().normalize(**request)
+        assert result.data is result.path is None
         assert result.report.issues[0].code == OoxmlMetadataFinding.ENCODE_FAILED
         assert result.report.removed_parts == ()
         assert "private" not in result.report.model_dump_json()
@@ -264,7 +262,7 @@ def test_existing_destination_preserved(tmp_path):
     path = tmp_path / "existing"
     path.write_bytes(b"keep")
     with pytest.raises(FileExistsError):
-        OoxmlMetadataSanitizer().normalize(NormalizationRequest(source=package(parts()), output_path=path))
+        OoxmlMetadataSanitizer().normalize(source=package(parts()), output_path=path)
     assert path.read_bytes() == b"keep"
 
 
@@ -274,7 +272,7 @@ def test_worker_contract():
     assert worker.name == "normalization_ooxml_metadata"
     assert not hasattr(worker, "implementation")
     assert not hasattr(worker, "version")
-    with pytest.raises(TypeError, match="NormalizationRequest"):
+    with pytest.raises(TypeError, match="source must be a path"):
         worker.normalize({})
 
 

@@ -1,17 +1,15 @@
 """Represent each CSV row as an XML element, keeping every field a string."""
 
+import asyncio
 from collections.abc import Sequence
 from pathlib import Path
-from .utils import (
+from .utils import empty_finding, mismatch_finding, parse_finding, stopped
+from ...shared.csv_text import (
     CsvParseError,
     CsvRow,
-    empty_finding,
-    mismatch_finding,
-    parse_finding,
     parsed_rows,
     require_delimiter,
     require_header,
-    stopped,
     unique_names,
 )
 from ..models import (
@@ -21,10 +19,11 @@ from ..models import (
     TextReadFinding,
     TextReadResult,
 )
+from ..utils.sources import reads_whole_documents
 from ..utils.sources import failure, prepare_source, read_source_text, require_encoding
 from ..utils.xml_text import XmlText
 from ...layout_analysis.models import LayoutAnalysisResult
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact
 from ...normalization.models import TextEncoding
 
 
@@ -59,6 +58,19 @@ class CsvXmlTextReader:
     def name(self) -> str:
         return "text_reader_csv_xml"
 
+    async def read_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TextReadResult:
+        """``read``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.read, source, layout=layout, region_ids=region_ids
+        )
+
+    @reads_whole_documents
     def read(
         self,
         source: Path | str | bytes | Artifact,

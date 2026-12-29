@@ -2,11 +2,20 @@
 
 import json
 import re
+from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from enum import StrEnum
 from html import escape as html_escape
-from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
+from itertools import islice, takewhile, zip_longest
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, overload
 from xml.sax.saxutils import escape as xml_escape
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    GetCoreSchemaHandler,
+    model_validator,
+)
+from pydantic_core import CoreSchema, core_schema
 from ..shared.csv_text import unique_names
 from ..text_reader.utils.xml_text import XmlText
 
@@ -47,6 +56,10 @@ class TableFindingCode(StrEnum):
     REGION_UNRESOLVED = (
         "region_unresolved"  # Region's location not found in the source.
     )
+    LAYOUT_NOT_USED = (
+        "layout_not_used"  # Extractor works on whole documents only, and did.
+    )
+    SKIPPED = "skipped"  # The caller turned table extraction off.
     LAYOUT_MISMATCH = "layout_mismatch"  # Layout dimensions do not match the source.
     PAGE_MISSING = "page_missing"  # Requested page does not exist.
 
@@ -91,8 +104,9 @@ class TableFindingCode(StrEnum):
     SPAN_SHORTENED = (
         "span_shortened"  # A cell's span ran into another cell and was shortened.
     )
+    GRID_MISMATCH = "grid_mismatch"  # The OCR service saw other rows or columns than the table's lines; not returned.
     CELLS_OUTSIDE_TABLES = (
-        "cells_outside_tables"  # Filled cells outside declared tables were not read.
+        "cells_outside_tables"  # Filled cells that are not in a table were not read.
     )
 
 
@@ -134,9 +148,130 @@ class TableCell(BaseModel):
     header: bool = Field(
         default=False,
         strict=True,
-        description="True only when the source marks the cell as a header (an HTML <th>, a declared header row); never inferred from how it looks.",
+        description="Whether the cell is a header: the source marks it as one (an HTML <th>, a declared header row), or, in a Word, PowerPoint, Excel or HTML table without a declared header row, it is in a first row that is bold or coloured unlike the row below, or, in a PDF table, it is between the first two of only horizontal lines, or in a first row that is repeated where the table continues on the next page.",
         examples=[False, True],
     )
+    image_region_ids: tuple[Annotated[str, Field(min_length=1)], ...] = Field(
+        default=(),
+        description="The layout regions of the pictures in the cell, in order; empty when it has none, or when no layout was given. The image extractor's pictures have the same region_id.",
+        examples=[(), ("body-r4",)],
+    )
+
+
+_LoadedCells = Annotated[tuple[TableCell, ...], Field(min_length=1)]
+
+
+class LazyCells(Sequence[TableCell]):
+    """A table's cells, read from the document each time they are asked for.
+
+    For a format read row by row, whose tables may be too long to keep in memory.
+    It works like the tuple of cells it stands for: loop over it, take its length,
+    index it, compare it. Nothing read is kept; ``tuple(cells)`` loads them all.
+
+    ``rows`` starts a new read and yields each row's texts, None at a position that
+    no cell starts at, such as one covered by a merged cell; ``length`` is the number
+    of cells. The first ``header_rows`` rows are header cells, and so are the cells at
+    the positions in ``headers``. ``header_known`` is False when the document does not
+    say whether the first row holds the column names. ``spans`` has the rows and
+    columns that each merged cell covers, by its first position, and ``images`` the
+    layout regions of the pictures in a cell, by the cell's position.
+    """
+
+    def __init__(
+        self,
+        rows: Callable[[], Iterator[tuple[str | None, ...]]],
+        *,
+        length: int,
+        header_rows: int,
+        header_known: bool = True,
+        headers: Set[tuple[int, int]] = frozenset(),
+        spans: Mapping[tuple[int, int], tuple[int, int]] | None = None,
+        images: Mapping[tuple[int, int], tuple[str, ...]] | None = None,
+    ) -> None:
+        self.rows = rows
+        self.header_rows = header_rows
+        self.header_known = header_known
+        self.spans = spans or {}
+        self.images = images or {}
+        self._headers = headers
+        self._length = length
+
+    def with_rows(
+        self, rows: Callable[[], Iterator[tuple[str | None, ...]]]
+    ) -> "LazyCells":
+        """These cells with other texts, at the same positions."""
+        return LazyCells(
+            rows,
+            length=self._length,
+            header_rows=self.header_rows,
+            header_known=self.header_known,
+            headers=self._headers,
+            spans=self.spans,
+            images=self.images,
+        )
+
+    def __len__(self) -> int:
+        return self._length
+
+    def __iter__(self) -> Iterator[TableCell]:
+        for row, texts in enumerate(self.rows()):
+            for column, text in enumerate(texts):
+                if text is None:
+                    continue
+                at = row, column
+                row_span, column_span = self.spans.get(at, (1, 1))
+                yield TableCell(
+                    row=row,
+                    column=column,
+                    row_span=row_span,
+                    column_span=column_span,
+                    text=text,
+                    header=row < self.header_rows or at in self._headers,
+                    image_region_ids=self.images.get(at, ()),
+                )
+
+    @overload
+    def __getitem__(self, index: int) -> TableCell: ...
+    @overload
+    def __getitem__(self, index: slice) -> tuple[TableCell, ...]: ...
+    def __getitem__(self, index: int | slice) -> TableCell | tuple[TableCell, ...]:
+        if isinstance(index, slice):
+            wanted = range(self._length)[index]
+            if wanted.step < 0:
+                return (
+                    self[wanted[-1] : wanted[0] + 1 : -wanted.step][::-1]
+                    if wanted
+                    else ()
+                )
+            return tuple(islice(self, wanted.start, wanted.stop, wanted.step))
+        return next(islice(self, range(self._length)[index], None))
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if not isinstance(other, LazyCells | tuple) or len(self) != len(other):
+            return False
+        return all(mine == theirs for mine, theirs in zip_longest(self, other))
+
+    def __hash__(self) -> int:
+        return hash(tuple(self))
+
+    def __repr__(self) -> str:
+        return f"<{self._length} cells, read when asked for>"
+
+    @classmethod
+    def __get_pydantic_core_schema__(
+        cls, source: Any, handler: GetCoreSchemaHandler
+    ) -> CoreSchema:
+        """Kept as it is in a model; written out, and read back, as all the cells."""
+        cells = handler(_LoadedCells)
+        return core_schema.json_or_python_schema(
+            json_schema=cells,
+            python_schema=core_schema.is_instance_schema(cls),
+            serialization=core_schema.plain_serializer_function_ser_schema(
+                tuple, return_schema=cells
+            ),
+        )
 
 
 class ExtractedTable(BaseModel):
@@ -144,12 +279,16 @@ class ExtractedTable(BaseModel):
 
     The cells are the table. The ``to_*`` methods give the same table as HTML
     (which keeps everything), Markdown, a pandas DataFrame, JSON, or XML.
+
+    The cells are in memory, except those of a CSV or an Excel file: they are
+    ``LazyCells``, read from the file whenever they are needed.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    cells: tuple[TableCell, ...] = Field(
-        min_length=1,
+    # LazyCells come first, and are taken as they are: trying them as a tuple reads them all.
+    cells: LazyCells | _LoadedCells = Field(
+        union_mode="left_to_right",
         description="Each cell once, at its top-left position, listed row by row and left to right. A grid position no cell covers is a short row, not padding.",
     )
     row_count: int = Field(
@@ -171,9 +310,14 @@ class ExtractedTable(BaseModel):
         description="Zero-based source page, slide, or sheet where the table starts. Documents without pages use 0. Geometry belongs to layout analysis.",
         examples=[0, 3],
     )
+    sheet_name: Annotated[str, Field(min_length=1)] | None = Field(
+        default=None,
+        description="Name of the worksheet the table is on; None for a document that is not a workbook.",
+        examples=["Sales 2026", None],
+    )
     region_id: Annotated[str, Field(min_length=1)] | None = Field(
         default=None,
-        description="Input layout region that produced this table, or None for standalone whole-document extraction.",
+        description="Input layout region that produced this table, the first one of a table that continues on the next page; None for standalone whole-document extraction.",
         examples=[None, "html-r4"],
     )
     method: TableExtractMethod = Field(
@@ -182,12 +326,14 @@ class ExtractedTable(BaseModel):
     )
     caption: Annotated[str, Field(min_length=1)] | None = Field(
         default=None,
-        description="A caption or title the author attached to the table, as stored; None when there is none. Never text found near the table.",
+        description="A caption or title the author attached to the table, as stored, or on a worksheet the title written above it; None when there is none.",
         examples=[None, "Prices in 2026"],
     )
 
     @model_validator(mode="after")
     def _grid(self) -> Self:
+        if isinstance(self.cells, LazyCells):
+            return self  # Read row by row, so in order; its extractor checks the rest.
         anchors = [(cell.row, cell.column) for cell in self.cells]
         if any(left >= right for left, right in zip(anchors, anchors[1:])):
             raise ValueError("cells must be listed row by row, each position once")
@@ -222,17 +368,29 @@ class ExtractedTable(BaseModel):
     #   at its top-left position; a position where no cell starts has no value
     #   (None, null, no element, or empty in Markdown).
 
-    def _coverage(self) -> dict[tuple[int, int], TableCell]:
-        """The cell covering each covered (row, column) position."""
+    def _coverage(self, stop: int | None = None) -> dict[tuple[int, int], TableCell]:
+        """The cell covering each covered (row, column) position, for cells above row ``stop`` alone."""
         owner: dict[tuple[int, int], TableCell] = {}
-        for cell in self.cells:
+        for cell in takewhile(lambda cell: stop is None or cell.row < stop, self.cells):
             for row in range(cell.row, cell.row + cell.row_span):
                 for column in range(cell.column, cell.column + cell.column_span):
                     owner[(row, column)] = cell
         return owner
 
-    def _header_row_count(self) -> int:
+    def image_cells(self) -> dict[tuple[int, int], tuple[str, ...]]:
+        """The layout regions of the pictures in the table, by the row and column of their cell."""
+        if isinstance(self.cells, LazyCells):
+            return dict(sorted(self.cells.images.items()))
+        return {
+            (cell.row, cell.column): cell.image_region_ids
+            for cell in self.cells
+            if cell.image_region_ids
+        }
+
+    def header_row_count(self) -> int:
         """Leading rows in which every covered position belongs to a header cell."""
+        if isinstance(self.cells, LazyCells):
+            return self.cells.header_rows
         owner = self._coverage()
         count = 0
         for row in range(self.row_count):
@@ -246,10 +404,10 @@ class ExtractedTable(BaseModel):
             count += 1
         return count
 
-    def _column_labels(self) -> tuple[str, ...]:
+    def column_labels(self) -> tuple[str, ...]:
         """One unique label per column, shared by the row-based forms."""
-        owner = self._coverage()
-        rows = self._header_row_count()
+        rows = self.header_row_count()
+        owner = self._coverage(rows) if rows else {}
         labels: list[str] = []
         for column in range(self.column_count):
             texts: list[str] = []
@@ -264,13 +422,36 @@ class ExtractedTable(BaseModel):
             labels.append(" / ".join(texts) or f"Column {column + 1}")
         return unique_names(labels)[0]
 
-    def _data_rows(self) -> list[list[str | None]]:
-        """The rows after the header rows: each cell's text where it starts, else None."""
-        starts = {(cell.row, cell.column): cell.text for cell in self.cells}
-        return [
-            [starts.get((row, column)) for column in range(self.column_count)]
-            for row in range(self._header_row_count(), self.row_count)
-        ]
+    def data_rows(self, *, fill_down: bool = False) -> Iterator[list[str | None]]:
+        """The rows after the header rows, one at a time: each cell's text where it starts, else None.
+
+        ``fill_down`` repeats the text of a cell merged over several rows in each of them.
+        """
+        header_rows = self.header_row_count()
+        if isinstance(self.cells, LazyCells):
+            spans = self.cells.spans if fill_down else {}
+            merged: dict[
+                int, tuple[str, int]
+            ] = {}  # By column: the text, and to where.
+            for row, texts in enumerate(self.cells.rows()):
+                values = [*texts, *[None] * (self.column_count - len(texts))]
+                if spans:
+                    for column, text in enumerate(texts):
+                        if text is not None and (row, column) in spans:
+                            merged[column] = text, row + spans[row, column][0]
+                    for column, (text, end) in merged.items():
+                        if row < end:
+                            values[column] = text
+                if row >= header_rows:
+                    yield values
+            return
+        starts = {
+            (row, cell.column): cell.text
+            for cell in self.cells
+            for row in range(cell.row, cell.row + (cell.row_span if fill_down else 1))
+        }
+        for row in range(header_rows, self.row_count):
+            yield [starts.get((row, column)) for column in range(self.column_count)]
 
     def to_html(self) -> str:
         """The table as HTML: rowspan, colspan, <th>, and <caption> kept; nothing lost."""
@@ -303,13 +484,13 @@ class ExtractedTable(BaseModel):
 
     def to_markdown(self) -> str:
         """The table as a GFM pipe table: one header row of column labels; spans flattened."""
-        labels = self._column_labels()
+        labels = self.column_labels()
         lines = [
             self._markdown_row(labels),
             "|" + "|".join("---" for _ in labels) + "|",
             *(
                 self._markdown_row(["" if value is None else value for value in row])
-                for row in self._data_rows()
+                for row in self.data_rows()
             ),
         ]
         return "\n".join(lines)
@@ -326,15 +507,15 @@ class ExtractedTable(BaseModel):
                 "Table DataFrames require: pip install 'raggae[text-pandas]'"
             ) from error
         return pandas.DataFrame(
-            self._data_rows(),
-            columns=pandas.Index(self._column_labels(), dtype=object),
+            list(self.data_rows()),
+            columns=pandas.Index(self.column_labels(), dtype=object),
             dtype=object,
         )
 
     def to_json(self) -> str:
         """The table as JSON text: one object per data row, keyed by the column labels."""
-        labels = self._column_labels()
-        records = [dict(zip(labels, row)) for row in self._data_rows()]
+        labels = self.column_labels()
+        records = [dict(zip(labels, row)) for row in self.data_rows()]
         return json.dumps(records, separators=(",", ":"))
 
     def to_xml(self) -> str:
@@ -343,8 +524,8 @@ class ExtractedTable(BaseModel):
         Raises ValueError when the text holds a character XML 1.0 cannot represent.
         """
         xml = XmlText()
-        labels = self._column_labels()
-        rows = self._data_rows()
+        labels = self.column_labels()
+        rows = list(self.data_rows())
         texts = [self.caption or "", *labels, *(v for row in rows for v in row if v)]
         if any(xml.has_illegal(text) for text in texts):
             raise ValueError("the table holds a character XML 1.0 cannot represent")
@@ -424,7 +605,7 @@ class TableExtractResult(BaseModel):
         examples=["table_extractor_html"],
     )
     outcome: TableExtractOutcome = Field(
-        description="Success means the requested scope completed; partial means some work is missing; failed means none completed; not_applicable means an unsupported format.",
+        description="Success means the requested scope completed; partial means some work is missing; failed means none completed; not_applicable means an unsupported format, or that extraction was skipped.",
         examples=["success", "partial", "failed", "not_applicable"],
     )
     tables: tuple[ExtractedTable, ...] = Field(

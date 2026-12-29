@@ -1,11 +1,13 @@
 """Tables declared in a Word document's main body, with python-docx."""
 
+import asyncio
 import re
 from collections.abc import Sequence
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 from zipfile import BadZipFile
+from .looks import CellLooks
 from ..models import (
     ExtractedTable,
     TableCell,
@@ -18,6 +20,7 @@ from ..utils import (
     finding,
     finish,
     nothing_selected,
+    picture_regions,
     office_package,
     read_source,
     select_table_regions,
@@ -27,15 +30,18 @@ from ...layout_analysis.models import (
     LayoutAnalysisResult,
     LayoutRegion,
 )
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact
 from ...shared.docx_text import (
+    DRAWINGS,
     W,
     children,
     paragraph_text,
     resolve,
     table_text,
+    text_boxes,
     unreadable,
 )
+from ...shared.header_rows import FilledCell, header_rows
 from ...shared.sources import as_artifact
 from ...text_reader.models import FindingCode
 
@@ -50,14 +56,16 @@ class DocxTableExtractor:
     """Return the tables declared in a Word document's main body, with python-docx.
 
     Without a layout: every body table in body order, tables inside content
-    controls included. Each is an ``ExtractedTable`` with
+    controls and text boxes included. Each is an ``ExtractedTable`` with
     ``method="declared"`` and ``page_index=0`` (a .docx stores no pages),
     its grid built from Word's table model: ``w:gridSpan`` is a column span,
     a ``w:vMerge`` that restarts and then continues is a row span, and
     ``w:gridBefore`` leaves leading grid columns uncovered. The grid is as
     wide as the table's declared grid (``w:tblGrid``) or its widest row. The
     leading rows Word repeats as header rows (``w:tblHeader``) hold header
-    cells. ``caption`` is the table's alt-text title (``w:tblCaption``), else
+    cells; when there are none, the first row does if it is bold or coloured
+    unlike the row below, by itself or by the table's style, with the row of
+    names under a merged one. ``caption`` is the table's alt-text title (``w:tblCaption``), else
     its alt-text description (``w:tblDescription``).
 
     A cell's text is its paragraphs as ``DocxTextReader`` reads them, one per
@@ -70,8 +78,8 @@ class DocxTableExtractor:
     (``w:hMerge``) are not merged.
 
     Not read, each with one informational finding: tables in headers,
-    footers, footnotes, endnotes, or comments (``other_parts_unread``) and in
-    text boxes (``text_boxes_unread``).
+    footers, footnotes, endnotes, or comments (``other_parts_unread``), and text
+    boxes in a cell, whose text is not the cell's (``text_boxes_unread``).
 
     With a layout: the tables at or inside each requested element, located as
     ``DocxLayoutAnalyzer`` locates them. Without ``region_ids`` only table
@@ -106,7 +114,7 @@ class DocxTableExtractor:
             "Tables in headers, footers, footnotes, endnotes, or comments were not "
             "extracted; only the main body is read."
         ),
-        TableFindingCode.TEXT_BOXES_UNREAD: "Text boxes were not read.",
+        TableFindingCode.TEXT_BOXES_UNREAD: "The text of text boxes in cells was not read.",
         TableFindingCode.UNSUPPORTED_CONTENT: (
             "Embedded objects, equations, or imported content in cells were not read."
         ),
@@ -115,6 +123,18 @@ class DocxTableExtractor:
     @property
     def name(self) -> str:
         return "table_extractor_docx"
+
+    async def extract_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TableExtractResult:
+        """``extract``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.extract, source, layout=layout, region_ids=region_ids
+        )
 
     def extract(
         self,
@@ -160,7 +180,7 @@ class DocxTableExtractor:
         try:
             if selected is None:
                 return self._standalone(document)
-            return self._regions(document, selected)
+            return self._regions(document, selected, picture_regions(layout))
         except RecursionError:
             return failure(
                 self.name,
@@ -171,19 +191,15 @@ class DocxTableExtractor:
 
     def _standalone(self, document: Any) -> TableExtractResult:
         body = document.element.body
+        looks = CellLooks(document)
         found = DocxTableExtractor._tables(body, frozenset())
         tables: list[ExtractedTable] = []
         findings: list[TableExtractFinding] = []
         notes: set[TableFindingCode] = set()
         for element in found:
             DocxTableExtractor._read(
-                element, None, frozenset(), tables, findings, notes
+                element, None, frozenset(), looks, {}, tables, findings, notes
             )
-        if any(
-            next(box.iter(f"{W}tbl"), None) is not None
-            for box in body.iter(f"{W}txbxContent")
-        ):
-            notes.add(TableFindingCode.TEXT_BOXES_UNREAD)
         if any(
             not relation.is_external
             and relation.reltype.rsplit("/", 1)[-1] in _OTHER_PARTS
@@ -199,10 +215,20 @@ class DocxTableExtractor:
         return finish(self.name, tables, findings, 1, self._INFORMATIONAL)
 
     def _regions(
-        self, document: Any, selected: tuple[LayoutRegion, ...]
+        self,
+        document: Any,
+        selected: tuple[LayoutRegion, ...],
+        drawn: tuple[LayoutRegion, ...],
     ) -> TableExtractResult:
         part = str(document.part.partname).lstrip("/")
         body = document.element.body
+        # By the element's id, which holds only while the element is kept.
+        pictures: dict[int, tuple[str, Any]] = {}
+        for region in drawn:
+            location = region.location
+            if isinstance(location, DocxElementLocation) and location.part == part:
+                element = resolve(body, location.child_indexes)
+                pictures[id(element)] = region.id, element
         findings: list[TableExtractFinding] = []
         resolved: list[tuple[LayoutRegion, Any]] = []
         for region in selected:
@@ -243,6 +269,7 @@ class DocxTableExtractor:
         for _, element in resolved:
             counts[id(element)] = counts.get(id(element), 0) + 1
         owners = frozenset(id(element) for _, element in resolved)
+        looks = CellLooks(document)
         tables: list[ExtractedTable] = []
         completed = 0
         for region, element in resolved:
@@ -268,7 +295,7 @@ class DocxTableExtractor:
                 )
             for table in found:
                 DocxTableExtractor._read(
-                    table, region.id, excluded, tables, findings, notes
+                    table, region.id, excluded, looks, pictures, tables, findings, notes
                 )
             findings.extend(
                 DocxTableExtractor._note(code, region.id) for code in sorted(notes)
@@ -278,23 +305,33 @@ class DocxTableExtractor:
     @staticmethod
     def _tables(node: Any, excluded: frozenset[int]) -> list[Any]:
         """The table at ``node``, or the tables in it at body level (through
-        content controls), leaving out those owned by other regions."""
+        content controls) and in its text boxes, leaving out those owned by other
+        regions."""
         if node.tag == f"{W}tbl":
             return [node]
-        return [
-            table for table in children(node, f"{W}tbl") if id(table) not in excluded
-        ]
+        blocks = [node] if node.tag == f"{W}p" else children(node, f"{W}p", f"{W}tbl")
+        tables: list[Any] = []
+        for block in blocks:
+            if block.tag == f"{W}tbl" and id(block) not in excluded:
+                tables.append(block)
+            for box in text_boxes(block):
+                tables += DocxTableExtractor._tables(box, excluded)
+        return tables
 
     @staticmethod
     def _read(
         element: Any,
         region_id: str | None,
         excluded: frozenset[int],
+        looks: CellLooks,
+        pictures: dict[int, tuple[str, Any]],
         tables: list[ExtractedTable],
         findings: list[TableExtractFinding],
         notes: set[TableFindingCode],
     ) -> None:
-        table = DocxTableExtractor._grid(element, region_id, excluded, notes)
+        table = DocxTableExtractor._grid(
+            element, region_id, excluded, looks, pictures, notes
+        )
         if table is None:
             findings.append(
                 finding(
@@ -312,6 +349,8 @@ class DocxTableExtractor:
         table: Any,
         region_id: str | None,
         excluded: frozenset[int],
+        looks: CellLooks,
+        pictures: dict[int, tuple[str, Any]],
         notes: set[TableFindingCode],
     ) -> ExtractedTable | None:
         """The table's grid from Word's table model; None when no cell has text."""
@@ -328,9 +367,10 @@ class DocxTableExtractor:
             if not DocxTableExtractor._is_header(row):
                 break
             headers += 1
-        # Each cell as [row, column, row_span, column_span, text]; a vertical
-        # merge continues the cell that starts above at the same columns.
+        # Each cell as [row, column, row_span, column_span, text, picture regions]; a
+        # vertical merge continues the cell that starts above at the same columns.
         cells: list[list[Any]] = []
+        elements: list[Any] = []
         open_merges: dict[int, int] = {}
         widest = 0
         for y, row in enumerate(rows):
@@ -340,11 +380,14 @@ class DocxTableExtractor:
             for cell in children(row, f"{W}tc"):
                 span = max(1, DocxTableExtractor._number(cell, ("tcPr", "gridSpan"), 1))
                 merge = DocxTableExtractor._vertical_merge(cell)
-                text = (
-                    ""
-                    if row_elsewhere or id(cell) in excluded
-                    else DocxTableExtractor._cell_text(cell, excluded, read, notes)
-                )
+                text, images = "", ()
+                if not row_elsewhere and id(cell) not in excluded:
+                    text = DocxTableExtractor._cell_text(cell, excluded, read, notes)
+                    images = tuple(
+                        pictures[id(drawing)][0]
+                        for drawing in (cell.iter(*DRAWINGS) if pictures else ())
+                        if id(drawing) in pictures
+                    )
                 origin = open_merges.get(x)
                 if (
                     merge == "continue"
@@ -352,6 +395,7 @@ class DocxTableExtractor:
                     and cells[origin][3] == span
                 ):
                     cells[origin][2] += 1
+                    cells[origin][5] += images
                     if text:
                         joined = (
                             f"{cells[origin][4]}\n{text}" if cells[origin][4] else text
@@ -361,7 +405,8 @@ class DocxTableExtractor:
                 else:
                     if merge == "restart":
                         continued[x] = len(cells)
-                    cells.append([y, x, 1, span, text])
+                    cells.append([y, x, 1, span, text, images])
+                    elements.append(cell)
                 x += span
             open_merges = continued
             widest = max(widest, x)
@@ -370,6 +415,23 @@ class DocxTableExtractor:
             return None
         grid = table.find(f"{W}tblGrid")
         declared = 0 if grid is None else len(grid.findall(f"{W}gridCol"))
+        column_count = max(declared, widest)
+        if not headers:
+
+            def filled(row: int) -> list[FilledCell]:
+                return [
+                    found
+                    for (y, x, height, width, *_), element in zip(cells, elements)
+                    if y == row
+                    and (found := looks.filled(element, x, width, height)) is not None
+                ]
+
+            headers = header_rows(
+                filled,
+                len(rows),
+                column_count,
+                known=looks.styled_first_row(table),
+            )
         return ExtractedTable(
             cells=tuple(
                 TableCell(
@@ -379,11 +441,12 @@ class DocxTableExtractor:
                     column_span=column_span,
                     text=text,
                     header=y < headers,
+                    image_region_ids=images,
                 )
-                for y, x, row_span, column_span, text in cells
+                for y, x, row_span, column_span, text, images in cells
             ),
             row_count=len(rows),
-            column_count=max(declared, widest),
+            column_count=column_count,
             page_index=0,
             region_id=region_id,
             method="declared",

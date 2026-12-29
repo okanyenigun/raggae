@@ -56,7 +56,7 @@ def test_columns_precede_rows_even_when_row_gap_is_wider(direction, expected):
         ("d", (330, 250, 550, 290)), ("a", (40, 60, 260, 100)),
         ("c", (330, 60, 550, 100)), ("b", (40, 250, 260, 290)),
     )
-    result = GeometricReadingOrderResolver().resolve_order(document, direction=direction)
+    result = GeometricReadingOrderResolver(direction=direction).resolve_order(document)
     assert pairs(result) == expected
     assert result.outcome == "success"
     assert any(edge.basis == "vertical_gap" for edge in result.edges)
@@ -162,7 +162,7 @@ def test_invalid_inputs_are_caller_errors():
     with pytest.raises(TypeError):
         GeometricReadingOrderResolver().resolve_order({})
     with pytest.raises(ValueError):
-        GeometricReadingOrderResolver().resolve_order(layout(), direction="automatic")
+        GeometricReadingOrderResolver(direction="automatic")
 
 
 def test_real_pdf_analyzer_feeds_geometric_ordering(invoice_pdf):
@@ -173,3 +173,71 @@ def test_real_pdf_analyzer_feeds_geometric_ordering(invoice_pdf):
     assert not result.unresolved_region_ids
     assert len(result.edges) == len(document.regions) - 1
     assert {identifier for pair in pairs(result) for identifier in pair} == {region.id for region in document.regions}
+
+
+def ordered(*boxes, policy=None):
+    """Resolve one page; each box is (id, bbox, native_order)."""
+    document = LayoutAnalysisResult(
+        outcome="success",
+        surfaces=(LayoutSurface(id_="page-1", location=PdfPageLocation(page_number=1), width=600, height=800),),
+        regions=tuple(
+            LayoutRegion(id=name, surface_id="page-1", kind="text", bbox=box, native_order=order)
+            for name, box, order in boxes
+        ),
+    )
+    return GeometricReadingOrderResolver(policy=policy).resolve_order(document)
+
+
+TITLE, FOOTER = (20, 10, 580, 30), (20, 730, 580, 750)
+IMAGE, OVERLAY, BADGE = (40, 100, 400, 300), (60, 150, 280, 180), (100, 200, 300, 250)
+
+
+def test_native_order_orders_regions_geometry_cannot_separate():
+    result = ordered(("title", TITLE, 0), ("image", IMAGE, 2), ("overlay", OVERLAY, 1), ("footer", FOOTER, 3))
+    assert result.outcome == "success" and not result.unresolved_region_ids and not result.findings
+    assert [(edge.before_region_id, edge.after_region_id, edge.basis) for edge in result.edges] == [
+        ("title", "overlay", "horizontal_gap"), ("overlay", "image", "native_order"),
+        ("image", "footer", "horizontal_gap"),
+    ]
+
+
+def test_members_without_native_order_stay_unresolved_between_known_neighbours():
+    result = ordered(
+        ("title", TITLE, 0), ("image", IMAGE, 1), ("overlay", OVERLAY, 2), ("badge", BADGE, None), ("footer", FOOTER, 3),
+    )
+    assert result.outcome == "partial" and result.unresolved_region_ids == ("badge",)
+    assert set(pairs(result)) == {
+        ("title", "image"), ("image", "overlay"), ("overlay", "footer"), ("title", "badge"), ("badge", "footer"),
+    }
+    assert result.findings[0].code == "layout.order.unresolved"
+
+
+@pytest.mark.parametrize("orders", [(None, None), (1, 1), (1, None)])
+def test_fewer_than_two_distinct_native_positions_leave_the_tie(orders):
+    result = ordered(("title", TITLE, 0), ("image", IMAGE, orders[0]), ("overlay", OVERLAY, orders[1]), ("footer", FOOTER, 3))
+    assert result.outcome == "partial"
+    assert set(result.unresolved_region_ids) == {"image", "overlay"}
+    assert set(pairs(result)) == {("title", "image"), ("title", "overlay"), ("image", "footer"), ("overlay", "footer")}
+
+
+def test_tiebreak_can_be_switched_off():
+    result = ordered(
+        ("title", TITLE, 0), ("image", IMAGE, 2), ("overlay", OVERLAY, 1), ("footer", FOOTER, 3),
+        policy=ReadingOrderPolicy(native_order_tiebreak=False),
+    )
+    assert result.outcome == "partial"
+    assert set(result.unresolved_region_ids) == {"image", "overlay"}
+    assert all(edge.basis != "native_order" for edge in result.edges)
+
+
+def test_adjacent_ordered_clusters_are_linked_end_to_start():
+    boxes = (
+        ("a1", (40, 40, 300, 100), 0), ("a2", (60, 60, 280, 90), 1),
+        ("b1", (40, 400, 300, 460), 3), ("b2", (60, 420, 280, 450), 2),
+    )
+    assert ordered(*((name, box, None) for name, box, _ in boxes)).edges == ()
+    result = ordered(*boxes)
+    assert result.outcome == "success"
+    assert [(edge.before_region_id, edge.after_region_id, edge.basis) for edge in result.edges] == [
+        ("a1", "a2", "native_order"), ("a2", "b2", "horizontal_gap"), ("b2", "b1", "native_order"),
+    ]

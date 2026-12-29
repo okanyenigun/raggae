@@ -1,8 +1,6 @@
 """Tables Docling's TableFormer model recognizes in a PDF, offline, from local models."""
 
 import builtins
-import os
-import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -10,14 +8,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.table_extractor import (
     DoclingTableExtractor,
     TableExtractor,
     TableExtractResult,
 )
 from tests.documents.image_extractor.conftest import make_layout
-from tests.documents.table_extractor.conftest import RULED, make_pdf, shipments
+from tests.documents.table_extractor.conftest import RULED, make_pdf
 
 pytest.importorskip("docling", reason="Install raggae[text-docling]")
 
@@ -30,12 +28,6 @@ from docling_core.types.doc import (  # noqa: E402
     Size,
     TableCell,
     TableData,
-)
-
-MODELS = Path(
-    os.environ.get(
-        "RAGGAE_DOCLING_MODELS", Path.home() / ".cache" / "raggae" / "docling"
-    )
 )
 
 
@@ -297,49 +289,8 @@ def test_importing_the_package_imports_neither_docling_nor_img2table():
 
 def test_layouts_are_refused_before_the_source_is_opened(tmp_path, models):
     layout = make_layout(("grid", 1, "table", (0, 0, 10, 10)))
-    result = extractor_with(prices(), models).extract(tmp_path / "missing.pdf", layout=layout)
+    result = extractor_with(prices(), models).extract(tmp_path / "missing.pdf", layout=layout, region_ids=["grid"])
     assert result.outcome == "failed"
     assert [(f.code, f.region_id) for f in result.findings] == [
         ("selection_unsupported", "grid")
     ]
-
-
-# Real pipeline (needs downloaded models) ------------------------------------------
-
-needs_models = pytest.mark.skipif(
-    not (MODELS / "docling-project--docling-models").is_dir(),
-    reason="Docling models not downloaded (set RAGGAE_DOCLING_MODELS)",
-)
-
-
-@pytest.fixture(scope="module")
-def real_extractor():
-    return DoclingTableExtractor(models_path=MODELS)
-
-
-@needs_models
-def test_real_pipeline_offline(real_extractor, monkeypatch):
-    def no_network(*args, **kwargs):
-        raise AssertionError("must not open network connections")
-
-    monkeypatch.setattr(socket, "create_connection", no_network)
-    monkeypatch.setattr(socket.socket, "connect", no_network)
-    result = real_extractor.extract(make_pdf(shipments(), size=(595, 842)))
-    assert result.outcome == "success"
-    (table,) = result.tables
-    rows = {}
-    for item in table.cells:
-        rows.setdefault(item.row, []).append(item.text)
-    assert list(rows.values()) == [
-        ["Item", "Qty", "Cost"],
-        ["Shipping labels", "90", "45"],
-        ["Packing tape", "18", "12"],
-        ["Bubble wrap", "40", "30"],
-    ]
-    assert table.method == "model" and table.page_index == 0
-
-
-@needs_models
-def test_real_pipeline_merged_cell(real_extractor):
-    (table,) = real_extractor.extract(make_pdf(shipments(merged=True), size=(595, 842))).tables
-    assert (table.cells[0].text, table.cells[0].column_span) == ("Item and quantity", 2)

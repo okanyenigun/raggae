@@ -17,7 +17,7 @@ class ContentTypeFinding(StrEnum):
 class ContentTypePolicy(BaseModel):
     """What content-type detection reads, and which formats it will accept."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     prefix_bytes: int = Field(
         default=8_192,

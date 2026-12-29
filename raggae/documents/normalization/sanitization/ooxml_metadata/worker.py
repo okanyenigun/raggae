@@ -1,9 +1,11 @@
 """Remove standard core, application, and custom-property parts from OOXML."""
 
+import asyncio
+from pathlib import Path
 import copy
 import posixpath
 import zipfile
-from typing import BinaryIO, Literal, Unpack, overload
+from typing import BinaryIO, Literal
 from urllib.parse import unquote
 from xml.etree import ElementTree as ET
 from .models import (
@@ -14,8 +16,7 @@ from .models import (
 )
 from ...io import SharedInputOutputHandler
 from ...utils import ooxml_relationship_part, resolve_ooxml_target
-from ...models import NormalizationRequest, NormalizationResult
-from ...request import NormalizationArguments, resolve_request
+from ...models import NormalizationResult, NormalizationSource
 
 
 _CT = "http://schemas.openxmlformats.org/package/2006/content-types"
@@ -40,28 +41,27 @@ class OoxmlMetadataSanitizer:
     def name(self) -> str:
         return "normalization_ooxml_metadata"
 
-    @overload
-    def normalize(
-        self, request: NormalizationRequest
-    ) -> NormalizationResult[OoxmlMetadataReport]: ...
-
-    @overload
-    def normalize(
-        self, **kwargs: Unpack[NormalizationArguments]
-    ) -> NormalizationResult[OoxmlMetadataReport]: ...
+    async def normalize_async(
+        self,
+        source: NormalizationSource,
+        *,
+        output_path: Path | str | None = None,
+    ) -> NormalizationResult[OoxmlMetadataReport]:
+        """``normalize``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.normalize, source, output_path=output_path)
 
     def normalize(
         self,
-        request: NormalizationRequest | None = None,
-        **kwargs: object,
+        source: NormalizationSource,
+        *,
+        output_path: Path | str | None = None,
     ) -> NormalizationResult[OoxmlMetadataReport]:
-        request = resolve_request(request, kwargs)
-        report, artifact = self._io_handler.execute(
-            source=request.source,
-            output_path=request.output_path,
+        """Normalize ``source`` (a path or bytes) in memory, or into ``output_path`` when given."""
+        return self._io_handler.execute(
+            source=source,
+            output_path=output_path,
             transform=self._transform,
         )
-        return NormalizationResult(artifact=artifact, report=report)
 
     def _transform(self, source: BinaryIO, output: BinaryIO) -> OoxmlMetadataReport:
         try:

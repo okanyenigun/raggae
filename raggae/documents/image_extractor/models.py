@@ -37,6 +37,10 @@ class ImageFindingCode(StrEnum):
     SELECTION_OVERLAP = (
         "selection_overlap"  # Selected regions claim the same picture; neither read.
     )
+    LAYOUT_NOT_USED = (
+        "layout_not_used"  # Extractor works on whole documents only, and did.
+    )
+    SKIPPED = "skipped"  # The caller turned image extraction off.
     LAYOUT_MISMATCH = "layout_mismatch"  # Layout dimensions do not match the source.
     PAGE_MISSING = "page_missing"  # Requested page does not exist.
     REGION_UNRESOLVED = (
@@ -115,6 +119,11 @@ class ExtractedImage(BaseModel):
         description="Zero-based source page, slide, or frame. The first PDF page is 0; documents without pages use 0 for every image. Geometry belongs to layout analysis.",
         examples=[0, 3],
     )
+    sheet_name: Annotated[str, Field(min_length=1)] | None = Field(
+        default=None,
+        description="Name of the worksheet the picture is on; None for a document that is not a workbook.",
+        examples=["Sales 2026", None],
+    )
     region_id: Annotated[str, Field(min_length=1)] | None = Field(
         default=None,
         description="Input layout region that produced this image, or None for standalone whole-document extraction.",
@@ -180,7 +189,7 @@ class ImageExtractResult(BaseModel):
         examples=["image_extractor_pikepdf"],
     )
     outcome: ImageExtractOutcome = Field(
-        description="Success means the requested scope completed; partial means some work is missing; failed means none completed; not_applicable means an unsupported format.",
+        description="Success means the requested scope completed; partial means some work is missing; failed means none completed; not_applicable means an unsupported format, or that extraction was skipped.",
         examples=["success", "partial", "failed", "not_applicable"],
     )
     images: tuple[ExtractedImage, ...] = Field(

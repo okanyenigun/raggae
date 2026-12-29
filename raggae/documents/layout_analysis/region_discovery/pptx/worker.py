@@ -1,5 +1,6 @@
 """Locate native slide shapes; source stacking order is not reading order."""
 
+import asyncio
 from pathlib import Path
 from io import BytesIO
 from math import isfinite
@@ -18,16 +19,32 @@ from ...models import (
     RegionKind,
 )
 from ...utils import resolve_source
-from ....normalization.artifacts import Artifact
+from ....shared.artifacts import Artifact
+from ....shared.captions import is_caption
+from ....shared.pptx_text import is_footer, is_video
+from ....shared.pptx_text import kind as shape_kind
 
 type Transform = tuple[float, float, float, float]
 
 
 class PptxLayoutAnalyzer:
-    """Map direct slide text, tables and pictures, including supported groups."""
+    """Map direct slide text, tables and pictures, including supported groups.
 
-    def __init__(self, policy: PptxLayoutPolicy | None = None) -> None:
-        self._policy = policy if policy is not None else PptxLayoutPolicy()
+    A text that starts like a caption ("Table 1: Staff") is a ``caption`` region. A
+    chart is a ``table`` region, since ``PptxTableExtractor`` reads its numbers.
+    A slide's footer, date and number are not regions, and neither are its speaker
+    notes, which ``PptxTextReader`` reads by itself.
+
+    Configure it with a ``PptxLayoutPolicy``, or with the policy's fields as keywords
+    (``PptxLayoutAnalyzer(max_slides=20)``), not both.
+    """
+
+    def __init__(self, policy: PptxLayoutPolicy | None = None, **settings: Any) -> None:
+        if policy is not None and settings:
+            raise TypeError(
+                "pass a PptxLayoutPolicy or its fields as keywords, not both"
+            )
+        self._policy = policy if policy is not None else PptxLayoutPolicy(**settings)
 
     @property
     def policy(self) -> PptxLayoutPolicy:
@@ -36,6 +53,12 @@ class PptxLayoutAnalyzer:
     @property
     def name(self) -> str:
         return "layout_analysis_pptx"
+
+    async def analyze_async(
+        self, source: Path | str | bytes | Artifact
+    ) -> LayoutAnalysisResult:
+        """``analyze``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.analyze, source)
 
     def analyze(self, source: Path | str | bytes | Artifact) -> LayoutAnalysisResult:
         source = resolve_source(source)
@@ -150,7 +173,7 @@ class PptxLayoutAnalyzer:
         regions: list[LayoutRegion],
         findings: list[LayoutFinding],
     ) -> None:
-        from pptx.enum.shapes import MSO_SHAPE_TYPE, PP_PLACEHOLDER
+        from pptx.enum.shapes import PP_PLACEHOLDER
         from pptx.oxml.ns import qn
 
         assert isinstance(surface.location, PptxSlideLocation)
@@ -172,8 +195,10 @@ class PptxLayoutAnalyzer:
                 break
             shape, path, transform = pending.pop()
             count += 1
+            if is_footer(shape):
+                continue
             issue = None
-            if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+            if shape_kind(shape) == "group":
                 if not len(shape.shapes):
                     continue
                 try:
@@ -190,9 +215,9 @@ class PptxLayoutAnalyzer:
                     continue
             kind: RegionKind = "unknown"
             if issue is None:
-                if shape.has_table:
+                if shape.has_table or shape.has_chart:
                     kind = "table"
-                elif shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
+                elif shape_kind(shape) == "picture" and not is_video(shape):
                     kind = "image"
                     if any(
                         blip.get(qn("r:link"))
@@ -201,9 +226,10 @@ class PptxLayoutAnalyzer:
                         issue = "linked_image"
                 elif shape.has_text_frame:
                     if not shape.text_frame.text.strip():
-                        if (
-                            shape.is_placeholder
-                            or shape.shape_type == MSO_SHAPE_TYPE.TEXT_BOX
+                        # An empty text box shows nothing; other shapes may be drawn.
+                        if shape.is_placeholder or (
+                            shape.element.is_textbox
+                            and not shape.element.has_custom_geometry
                         ):
                             continue
                     else:
@@ -214,6 +240,8 @@ class PptxLayoutAnalyzer:
                             PP_PLACEHOLDER.VERTICAL_TITLE,
                         ):
                             kind = "heading"
+                        elif is_caption(shape.text_frame.text):
+                            kind = "caption"
                 if kind == "unknown":
                     issue = "unsupported_shape"
             bbox = None
@@ -264,18 +292,6 @@ class PptxLayoutAnalyzer:
                     code="layout.pptx.inherited_content",
                     surface_id=surface.id_,
                     message="Layout/master decorations were not mapped as direct slide regions.",
-                )
-            )
-        if (
-            slide.has_notes_slide
-            and slide.notes_slide.notes_text_frame is not None
-            and slide.notes_slide.notes_text_frame.text.strip()
-        ):
-            findings.append(
-                LayoutFinding(
-                    code="layout.pptx.notes_unanalyzed",
-                    surface_id=surface.id_,
-                    message="Speaker notes were not analyzed.",
                 )
             )
         if slide.element.get("show") == "0" or any(

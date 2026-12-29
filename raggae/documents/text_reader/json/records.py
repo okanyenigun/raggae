@@ -1,5 +1,6 @@
 """Read each array item as one JSON record without flattening its contents."""
 
+import asyncio
 from collections.abc import Sequence
 from pathlib import Path
 from .utils import (
@@ -18,8 +19,9 @@ from ..models import (
     TextReadFinding,
     TextReadResult,
 )
+from ..utils.sources import reads_whole_documents
 from ...layout_analysis.models import LayoutAnalysisResult
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact
 from ...normalization.models import TextEncoding
 
 
@@ -40,6 +42,19 @@ class RecordJsonTextReader:
     def name(self) -> str:
         return "text_reader_record_json"
 
+    async def read_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TextReadResult:
+        """``read``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.read, source, layout=layout, region_ids=region_ids
+        )
+
+    @reads_whole_documents
     def read(
         self,
         source: Path | str | bytes | Artifact,

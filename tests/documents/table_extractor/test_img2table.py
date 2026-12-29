@@ -16,7 +16,7 @@ from raggae.documents.layout_analysis import (
     LayoutSurface,
     NativePdfLayoutAnalyzer,
 )
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.table_extractor import (
     Img2TableExtractor,
     TableExtractor,
@@ -44,12 +44,18 @@ class Counter:
     def __init__(self):
         self.calls = 0
 
+    async def recognize_async(self, image):
+        return self.recognize(image)
+
     def recognize(self, image):
         self.calls += 1
         return f" cell {self.calls} "
 
 
 class Broken:
+    async def recognize_async(self, image):
+        return self.recognize(image)
+
     def recognize(self, image):
         raise RuntimeError("private service details")
 
@@ -132,6 +138,9 @@ def test_tables_without_borders_need_the_borderless_option():
 
 class Blank:
     """Stands in for an OCR service that recognizes nothing."""
+
+    async def recognize_async(self, image):
+        return self.recognize(image)
 
     def recognize(self, image):
         return ""
@@ -321,6 +330,17 @@ def test_regions_on_image_frames_and_other_surfaces():
     result = Img2TableExtractor().extract(make_pdf(RULED), layout=html)
     assert result.outcome == "failed"
     assert [(f.code, f.region_id) for f in result.findings] == [("selection_unsupported", "markup")]
+
+
+def test_a_cell_names_the_picture_drawn_over_it():
+    # The layout measures the page in points, img2table in pixels.
+    table = ("grid", 1, "table", (20, 40, 280, 130))
+    (plain,) = Img2TableExtractor().extract(make_pdf(RULED), layout=make_layout(table)).tables
+    assert not plain.image_cells()
+    layout = make_layout(table, ("photo", 1, "image", (125, 105, 175, 125)), ("beside", 1, "image", (282, 105, 298, 125)))
+    (found,) = Img2TableExtractor().extract(make_pdf(RULED), layout=layout).tables
+    assert found.image_cells() == {(2, 1): ("photo",)}
+    assert grid(found) == grid(plain)
 
 
 def test_empty_selections_never_open_the_source(tmp_path):

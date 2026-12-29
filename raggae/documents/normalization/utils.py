@@ -1,17 +1,27 @@
 """Shared helpers for normalization inputs and outputs."""
 
 import posixpath
+import struct
+from collections.abc import Iterable, Iterator
+from io import BytesIO
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO
 from urllib.parse import unquote, urlsplit
+from PIL import Image, TiffImagePlugin
+from ..shared.image_pages import seek_page
 
 
-def require_path(value: object) -> Path:
-    if not isinstance(value, (str, Path)):
-        raise TypeError("path must be a Path or str")
-    if isinstance(value, str) and not value.strip():
-        raise ValueError("path cannot be blank")
-    return Path(value).absolute()
+# What Pillow raises for a damaged image: a TIFF page cut off in its tags gives any of these.
+IMAGE_DECODE_ERRORS = (
+    Image.DecompressionBombError,
+    EOFError,
+    KeyError,
+    OSError,
+    struct.error,
+    SyntaxError,
+    TypeError,
+    ValueError,
+)
 
 
 def write_all_bytes(
@@ -31,6 +41,34 @@ def write_all_bytes(
         ):
             raise OSError(error_message)
         offset += written
+
+
+def image_pages(image: Image.Image) -> Iterator[Image.Image]:
+    """``image`` itself, moved to each page of a TIFF file in turn; any other image is one page."""
+    for index in range(getattr(image, "n_frames", 1)):
+        seek_page(image, index)
+        yield image
+
+
+def save_image_pages(
+    output: BinaryIO,
+    pages: Iterable[tuple[Image.Image, dict[str, Any]]],
+    image_format: str,
+    count: int,
+) -> None:
+    """Write images with their save options, one at a time: one image, or a TIFF file of ``count`` pages."""
+    if count == 1:
+        for page, options in pages:
+            with page:
+                page.save(output, format=image_format, **options)
+        return
+    with TiffImagePlugin.AppendingTiffWriter(output) as writer:
+        for page, options in pages:
+            # Encoded apart, so that a page that fails leaves no half page to the writer.
+            with page, BytesIO() as encoded:
+                page.save(encoded, format=image_format, **options)
+                writer.write(encoded.getvalue())
+            writer.newFrame()
 
 
 def resolve_ooxml_target(relationship_part: str, target: str) -> str:

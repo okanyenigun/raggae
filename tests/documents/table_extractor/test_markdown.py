@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.table_extractor import (
     HtmlTableExtractor,
     MarkdownTableExtractor,
@@ -167,15 +167,12 @@ def test_missing_file_and_missing_markdown_it(tmp_path, monkeypatch):
         extract(PAGE)
 
 
-def test_layouts_are_refused_before_the_source_is_opened(tmp_path):
-    missing = tmp_path / "missing.md"
+def test_regions_of_another_format_are_refused_and_an_empty_selection_opens_nothing(tmp_path):
     layout = make_layout(("grid", 1, "table", (0, 0, 10, 10)))
-    result = MarkdownTableExtractor().extract(missing, layout=layout)
-    assert result.outcome == "failed"
+    result = extract(PAGE, layout=layout)
+    assert result.outcome == "failed" and not result.tables
     assert [(f.code, f.region_id) for f in result.findings] == [
         ("selection_unsupported", "grid")
     ]
-    empty = MarkdownTableExtractor().extract(missing, layout=layout, region_ids=[])
-    assert [(f.code, f.region_id) for f in empty.findings] == [
-        ("selection_unsupported", None)
-    ]
+    empty = extract(tmp_path / "missing.md", layout=layout, region_ids=[])
+    assert empty.outcome == "success" and codes(empty) == [("nothing_selected", None)]

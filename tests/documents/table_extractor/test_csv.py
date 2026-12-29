@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.table_extractor import (
     CsvTableExtractor,
     HtmlTableExtractor,
@@ -130,8 +130,8 @@ def test_malformed_quoting_ends_the_read_and_earlier_rows_are_kept():
     assert codes(first) == [("parse_failed", 0)]
 
 
-def test_a_field_above_the_csv_size_limit_ends_the_read():
-    result = extract("A\nok\n" + "x" * 200_000 + "\n")
+def test_a_field_above_the_csv_size_limit_ends_the_read(csv_field_limit):
+    result = extract("A\nok\n" + "x" * (csv_field_limit + 1) + "\n")
     assert rows(result.tables[0]) == [["A"], ["ok"]]
     assert result.outcome == "partial" and codes(result) == [("field_too_large", 0)]
 
@@ -160,7 +160,7 @@ def test_encoding_is_configured_never_guessed(tmp_path):
 def test_layouts_are_refused_before_the_source_is_opened(tmp_path):
     missing = tmp_path / "missing.csv"
     layout = make_layout(("grid", 1, "table", (0, 0, 10, 10)))
-    result = CsvTableExtractor().extract(missing, layout=layout)
+    result = CsvTableExtractor().extract(missing, layout=layout, region_ids=["grid"])
     assert result.outcome == "failed"
     assert [(f.code, f.region_id) for f in result.findings] == [
         ("selection_unsupported", "grid")

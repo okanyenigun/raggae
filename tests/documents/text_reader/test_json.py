@@ -16,7 +16,7 @@ from raggae.documents.layout_analysis import (
     LayoutSurface,
     PdfPageLocation,
 )
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.text_reader import JsonTextReader, TextReader, TextReadResult
 
 
@@ -76,6 +76,7 @@ def test_sources_common_shape_and_unchanged_file(tmp_path, kind, keyword):
             "page_index",
             "region_id",
             "content_format",
+            "sheet_name",
             "method",
         }
     assert TextReadResult.model_validate_json(result.model_dump_json()) == result
@@ -349,7 +350,7 @@ def test_unreadable_source_is_a_safe_failure(tmp_path, monkeypatch, kind):
     assert "private" not in result.model_dump_json()
 
 
-@pytest.mark.parametrize("selection", [None, ("first",), ["second", "first"]])
+@pytest.mark.parametrize("selection", [("first",), ["second", "first"]])
 def test_region_requests_reject_without_io(tmp_path, monkeypatch, layout, selection):
     def forbidden(*args, **kwargs):
         raise AssertionError("Unsupported selection must not read source")
@@ -360,7 +361,7 @@ def test_region_requests_reject_without_io(tmp_path, monkeypatch, layout, select
         tmp_path / "missing.json", layout=layout, region_ids=selection
     )
     assert result.outcome == "failed" and not result.blocks
-    expected = ("first", "second") if selection is None else tuple(selection)
+    expected = tuple(selection)
     assert tuple(f.region_id for f in result.findings) == expected
     assert all(f.code == "selection_unsupported" for f in result.findings)
 
@@ -370,15 +371,6 @@ def test_a_layout_is_refused_even_when_nothing_is_selected(tmp_path, layout, sel
     result = JsonTextReader().read(
         tmp_path / "missing.json", layout=layout, region_ids=selection
     )
-    assert result.outcome == "failed" and not result.blocks
-    assert [(f.code, f.region_id) for f in result.findings] == [
-        ("selection_unsupported", None)
-    ]
-
-
-def test_a_map_without_regions_is_refused_too(tmp_path, layout):
-    empty = LayoutAnalysisResult(outcome="success", surfaces=layout.surfaces)
-    result = JsonTextReader().read(tmp_path / "missing.json", layout=empty)
     assert result.outcome == "failed" and not result.blocks
     assert [(f.code, f.region_id) for f in result.findings] == [
         ("selection_unsupported", None)

@@ -1,9 +1,13 @@
-"""Source and layout-selection arguments shared by text readers and image extractors."""
+"""Source and layout-selection arguments shared by text readers and extractors, and reading a source again."""
 
-from collections.abc import Sequence
+import os
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
+from io import BytesIO
 from pathlib import Path
+from typing import BinaryIO
 from ..layout_analysis.models import LayoutAnalysisResult, LayoutRegion
-from ..normalization.artifacts import Artifact
+from .artifacts import Artifact
 
 
 def as_artifact(source: Path | str | bytes | Artifact) -> Artifact:
@@ -14,6 +18,31 @@ def as_artifact(source: Path | str | bytes | Artifact) -> Artifact:
     if not isinstance(source, Artifact):
         raise TypeError("source must be a path, bytes, or Artifact")
     return source
+
+
+def source_version(source: Artifact) -> tuple[int, int] | None:
+    """A file's size and time of change; None for bytes, which cannot change."""
+    if source.path is None:
+        return None
+    status = os.stat(source.path)
+    return status.st_size, status.st_mtime_ns
+
+
+@contextmanager
+def reopened(
+    source: Artifact, version: tuple[int, int] | None, what: str
+) -> Generator[BinaryIO]:
+    """The source, opened to read a table again; ``version`` is what it was when extracted."""
+    if source.path is None:
+        yield BytesIO(source.read_bytes())
+        return
+    with source.path.open("rb") as file:
+        status = os.fstat(file.fileno())
+        if version != (status.st_size, status.st_mtime_ns):
+            raise RuntimeError(
+                f"The {what} changed after its table was extracted; extract it again."
+            )
+        yield file
 
 
 def select_regions(

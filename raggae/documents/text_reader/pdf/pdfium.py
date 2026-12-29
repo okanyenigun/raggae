@@ -1,5 +1,6 @@
 """Read stored PDF characters with PDFium, by page or by layout region."""
 
+import asyncio
 import warnings
 from collections.abc import Sequence
 from contextlib import closing
@@ -8,17 +9,25 @@ from math import isclose
 from pathlib import Path
 from stat import S_ISREG
 from typing import Any
-from .geometry import Box, displayed_size, inside, pdf_box, user_unit, visible_crop
+from ...shared.pdfium import PDFIUM
+from ...shared.pdf_geometry import (
+    Box,
+    displayed_size,
+    inside,
+    pdf_box,
+    user_unit,
+    visible_crop,
+)
 from ...shared.pdf_geometry import assemble
 from ..models import FindingCode, TextBlock, TextReadFinding, TextReadResult
-from ..utils.sources import as_artifact, failure, nothing_selected, select_regions
+from ..utils.sources import as_artifact, failure, nothing_selected, select_text_regions
 from ...layout_analysis.models import (
     LayoutAnalysisResult,
     LayoutRegion,
     LayoutSurface,
     PdfPageLocation,
 )
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact, password_message
 
 
 class PdfiumTextReader:
@@ -34,16 +43,24 @@ class PdfiumTextReader:
     """
 
     _INFORMATIONAL = frozenset({FindingCode.EMPTY})
-
-    def __init__(self, *, password_error: int = 4) -> None:
-        # PDFium's error number for a missing or wrong password (FPDF_ERR_PASSWORD).
-        if isinstance(password_error, bool) or not isinstance(password_error, int):
-            raise TypeError("password_error must be an integer")
-        self._password_error = password_error
+    # PDFium's own error number for a missing or wrong password (FPDF_ERR_PASSWORD).
+    _PASSWORD_ERROR = 4
 
     @property
     def name(self) -> str:
         return "text_reader_pdfium"
+
+    async def read_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TextReadResult:
+        """``read``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.read, source, layout=layout, region_ids=region_ids
+        )
 
     def read(
         self,
@@ -53,7 +70,7 @@ class PdfiumTextReader:
         region_ids: Sequence[str] | None = None,
     ) -> TextReadResult:
         artifact = as_artifact(source)
-        selected = select_regions(layout, region_ids)
+        selected = select_text_regions(layout, region_ids)
         if selected == ():
             return nothing_selected(self.name)
         try:
@@ -86,45 +103,48 @@ class PdfiumTextReader:
                 "PDFium text reading requires: pip install 'raggae[text-pdf]'"
             ) from error
         password = artifact.password
-        try:
-            document = pdfium.PdfDocument(data, password=password)
-        except pdfium.PdfiumError as error:
-            if getattr(error, "err_code", None) == self._password_error:
-                code = (
-                    FindingCode.INVALID_PASSWORD
-                    if password
-                    else FindingCode.PASSWORD_REQUIRED
-                )
+        with PDFIUM:
+            try:
+                document = pdfium.PdfDocument(data, password=password)
+            except pdfium.PdfiumError as error:
+                if getattr(error, "err_code", None) == self._PASSWORD_ERROR:
+                    code = (
+                        FindingCode.INVALID_PASSWORD
+                        if password
+                        else FindingCode.PASSWORD_REQUIRED
+                    )
+                    return self._failure(code, password_message(password))
                 return self._failure(
-                    code, "PDF could not be opened with the supplied password."
+                    FindingCode.DECODE_FAILED, "PDF could not be opened."
                 )
-            return self._failure(FindingCode.DECODE_FAILED, "PDF could not be opened.")
-        try:
-            # PDFium ignores /UserUnit; read it from the same file with pikepdf,
-            # silencing its notice about a password an open PDF did not need.
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", UserWarning)
-                with pikepdf.Pdf.open(
-                    BytesIO(data), password=password or ""
-                ) as metadata:
-                    units = [
-                        user_unit(page.obj.get("/UserUnit", 1))
-                        for page in metadata.pages
-                    ]
-            if len(units) != len(document):
-                raise ValueError("page count mismatch")
-        except (pikepdf.PdfError, ValueError, TypeError, KeyError):
-            document.close()
-            return self._failure(FindingCode.DECODE_FAILED, "PDF could not be opened.")
-        try:
-            if not len(document):
+            try:
+                # PDFium ignores /UserUnit; read it from the same file with pikepdf,
+                # silencing its notice about a password an open PDF did not need.
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    with pikepdf.Pdf.open(
+                        BytesIO(data), password=password or ""
+                    ) as metadata:
+                        units = [
+                            user_unit(page.obj.get("/UserUnit", 1))
+                            for page in metadata.pages
+                        ]
+                if len(units) != len(document):
+                    raise ValueError("page count mismatch")
+            except (pikepdf.PdfError, ValueError, TypeError, KeyError):
+                document.close()
                 return self._failure(
-                    FindingCode.NO_PAGES, "PDF contains no usable pages."
+                    FindingCode.DECODE_FAILED, "PDF could not be opened."
                 )
-            surfaces = {} if layout is None else {s.id_: s for s in layout.surfaces}
-            return self._read_document(document, units, selected, surfaces)
-        finally:
-            document.close()
+            try:
+                if not len(document):
+                    return self._failure(
+                        FindingCode.NO_PAGES, "PDF contains no usable pages."
+                    )
+                surfaces = {} if layout is None else {s.id_: s for s in layout.surfaces}
+                return self._read_document(document, units, selected, surfaces)
+            finally:
+                document.close()
 
     def _read_document(
         self,

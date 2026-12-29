@@ -1,11 +1,11 @@
 """Pictures on Excel worksheets, with openpyxl."""
 
+import asyncio
 import warnings
 from collections.abc import Sequence
 from io import BytesIO
 from pathlib import Path
 from typing import Any
-from zipfile import BadZipFile
 from ..models import (
     ExtractedImage,
     ImageExtractFinding,
@@ -32,7 +32,7 @@ from ...layout_analysis.models import (
     XlsxRangeLocation,
 )
 from ...layout_analysis.utils import cell_bounds
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact
 from ...shared.sources import as_artifact
 
 
@@ -75,6 +75,18 @@ class XlsxImageExtractor:
     def name(self) -> str:
         return "image_extractor_xlsx"
 
+    async def extract_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> ImageExtractResult:
+        """``extract``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.extract, source, layout=layout, region_ids=region_ids
+        )
+
     def extract(
         self,
         source: Path | str | bytes | Artifact,
@@ -93,7 +105,8 @@ class XlsxImageExtractor:
         if isinstance(names, ImageExtractResult):
             return names
         try:
-            from openpyxl import load_workbook
+            import openpyxl  # noqa: F401
+            from ...shared.xlsx_book import UnreadableWorkbook, XlsxBook
         except ImportError as error:
             raise ImportError(
                 "Excel image extraction requires: pip install 'raggae[text-office]'"
@@ -101,8 +114,9 @@ class XlsxImageExtractor:
         try:
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
-                workbook = load_workbook(BytesIO(data))
-        except (BadZipFile, KeyError, ValueError, TypeError, AttributeError, OSError):
+                # Without the cells, which may be many: only pictures are needed.
+                workbook = XlsxBook(artifact, data, "formulas").frame
+        except UnreadableWorkbook:
             return failure(
                 self.name,
                 ImageFindingCode.DECODE_FAILED,
@@ -130,7 +144,9 @@ class XlsxImageExtractor:
             pictures = XlsxImageExtractor._pictures(sheet)
             found += len(pictures)
             for picture in pictures:
-                XlsxImageExtractor._extract(picture, index, None, images, findings)
+                XlsxImageExtractor._extract(
+                    picture, index, sheet.title, None, images, findings
+                )
             if XlsxImageExtractor._has_charts(sheet):
                 findings.append(XlsxImageExtractor._charts_finding(index))
         if not found:
@@ -203,7 +219,12 @@ class XlsxImageExtractor:
             sheet_pictures = XlsxImageExtractor._pictures(sheets[index])
             for picture in owned[number]:
                 XlsxImageExtractor._extract(
-                    sheet_pictures[picture], index, region.id, images, findings
+                    sheet_pictures[picture],
+                    index,
+                    sheets[index].title,
+                    region.id,
+                    images,
+                    findings,
                 )
         return finish(self.name, images, findings, completed, self._INFORMATIONAL)
 
@@ -228,6 +249,7 @@ class XlsxImageExtractor:
     def _extract(
         picture: Any,
         index: int,
+        sheet_name: str,
         region_id: str | None,
         images: list[ExtractedImage],
         findings: list[ImageExtractFinding],
@@ -251,7 +273,7 @@ class XlsxImageExtractor:
             alt_text=XlsxImageExtractor._description(picture),
         )
         if isinstance(extracted, ExtractedImage):
-            images.append(extracted)
+            images.append(extracted.model_copy(update={"sheet_name": sheet_name}))
         else:
             findings.append(extracted)
 

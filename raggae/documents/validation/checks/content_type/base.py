@@ -13,6 +13,10 @@ class ContentTypeDetector(Protocol):
     @property
     def name(self) -> str: ...
 
+    async def check_async(
+        self, path: Path, claimed_extension: str | None = None
+    ) -> CheckOutcome: ...
+
     def check(
         self, path: Path, claimed_extension: str | None = None
     ) -> CheckOutcome: ...

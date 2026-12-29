@@ -4,4 +4,9 @@ from .base import RegionRelationshipDetector
 from .models import RegionRelationship, RegionRelationshipResult
 from .worker import RuleBasedRegionRelationshipDetector
 
-__all__ = ["RegionRelationshipDetector", "RegionRelationship", "RegionRelationshipResult", "RuleBasedRegionRelationshipDetector"]
+__all__ = [
+    "RegionRelationshipDetector",
+    "RegionRelationship",
+    "RegionRelationshipResult",
+    "RuleBasedRegionRelationshipDetector",
+]

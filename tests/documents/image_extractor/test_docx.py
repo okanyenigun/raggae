@@ -23,7 +23,7 @@ from raggae.documents.layout_analysis import (
     LayoutSurface,
 )
 from raggae.documents.layout_analysis.region_discovery.docx import DocxLayoutAnalyzer
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from tests.documents.image_extractor.conftest import make_layout, picture_file, rezip
 
 R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"

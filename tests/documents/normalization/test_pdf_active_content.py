@@ -5,11 +5,11 @@ from types import SimpleNamespace
 
 import pikepdf
 import pytest
+
+from tests.documents.normalization.helpers import source_bytes
 from pydantic import ValidationError
 
 from raggae.documents.normalization import (
-    Artifact,
-    NormalizationRequest,
     NormalizationResult,
     PdfActiveContentFinding,
     PdfActiveContentIssue,
@@ -75,7 +75,7 @@ def add_all_features(document):
         ])
 
 
-@pytest.mark.parametrize("source_kind", ["bytes", "path", "artifact"])
+@pytest.mark.parametrize("source_kind", ["bytes", "path"])
 @pytest.mark.parametrize("disk", [False, True])
 def test_all_declared_removals_and_preserved_page_content(source_kind, disk, tmp_path):
     original = encoded_pdf(add_all_features)
@@ -84,12 +84,8 @@ def test_all_declared_removals_and_preserved_page_content(source_kind, disk, tmp
         path = tmp_path / "source.bin"
         path.write_bytes(original)
         source = path
-    elif source_kind == "artifact":
-        source = Artifact(data=original)
-    request = NormalizationRequest(
-        source=source, output_path=tmp_path / "clean.pdf" if disk else None,
-    )
-    result = PdfActiveContentSanitizer().normalize(request)
+    request = dict(source=source, output_path=tmp_path / "clean.pdf" if disk else None)
+    result = PdfActiveContentSanitizer().normalize(**request)
     assert type(result) is NormalizationResult
     assert result.outcome == "changed"
     assert result.report.page_count == 2
@@ -97,8 +93,8 @@ def test_all_declared_removals_and_preserved_page_content(source_kind, disk, tmp
         "script": 3, "automatic_action": 6, "launch_action": 2,
         "embedded_file": 3, "rich_media": 2, "remote_reference": 4,
     }
-    assert request.source.read_bytes() == original
-    with pikepdf.Pdf.open(BytesIO(result.artifact.read_bytes()), attempt_recovery=False) as actual:
+    assert source_bytes(request["source"]) == original
+    with pikepdf.Pdf.open(BytesIO(result.read_bytes()), attempt_recovery=False) as actual:
         assert not actual.is_encrypted
         assert len(actual.pages) == 2
         assert actual.docinfo["/Title"] == "Keep ordinary metadata"
@@ -128,11 +124,9 @@ def test_each_annotation_action(kind, category):
     def configure(document):
         document.pages[0].obj.Annots = pikepdf.Array([annotation(document, A=action(kind))])
 
-    result = PdfActiveContentSanitizer().normalize(NormalizationRequest(
-        source=encoded_pdf(configure), output_path=None,
-    ))
+    result = PdfActiveContentSanitizer().normalize(source=encoded_pdf(configure), output_path=None)
     assert result.report.removals == {category: 1}
-    with pikepdf.Pdf.open(BytesIO(result.artifact.read_bytes())) as actual:
+    with pikepdf.Pdf.open(BytesIO(result.read_bytes())) as actual:
         assert "/A" not in actual.pages[0].obj.Annots[0]
 
 
@@ -140,11 +134,9 @@ def test_empty_names_dictionary_removed_after_tree_removal():
     def configure(document):
         document.Root.Names = pikepdf.Dictionary(JavaScript=pikepdf.Dictionary(Names=pikepdf.Array([])))
 
-    result = PdfActiveContentSanitizer().normalize(NormalizationRequest(
-        source=encoded_pdf(configure), output_path=None,
-    ))
+    result = PdfActiveContentSanitizer().normalize(source=encoded_pdf(configure), output_path=None)
     assert result.report.removals == {"script": 1}
-    with pikepdf.Pdf.open(BytesIO(result.artifact.read_bytes())) as actual:
+    with pikepdf.Pdf.open(BytesIO(result.read_bytes())) as actual:
         assert "/Names" not in actual.Root
 
 
@@ -155,12 +147,10 @@ def test_no_targeted_content_returns_exact_original(empty_names, disk, tmp_path)
         if empty_names:
             document.Root.Names = pikepdf.Dictionary()
 
-    original = Artifact(data=encoded_pdf(configure))
-    result = PdfActiveContentSanitizer().normalize(NormalizationRequest(
-        source=original, output_path=tmp_path / "unused.pdf" if disk else None,
-    ))
+    original = encoded_pdf(configure)
+    result = PdfActiveContentSanitizer().normalize(source=original, output_path=tmp_path / "unused.pdf" if disk else None)
     assert result.outcome == "no_change"
-    assert result.artifact is original
+    assert result.data is original
     assert result.report.removals == {}
     assert not list(tmp_path.iterdir())
 
@@ -169,26 +159,22 @@ def test_internal_open_destination_is_removed_as_automatic_action():
     def configure(document):
         document.Root.OpenAction = pikepdf.Array([document.pages[0].obj, pikepdf.Name.Fit])
 
-    result = PdfActiveContentSanitizer().normalize(NormalizationRequest(
-        source=encoded_pdf(configure), output_path=None,
-    ))
+    result = PdfActiveContentSanitizer().normalize(source=encoded_pdf(configure), output_path=None)
     assert result.report.removals == {"automatic_action": 1}
 
 
 def test_changed_output_is_idempotent():
     worker = PdfActiveContentSanitizer()
-    first = worker.normalize(NormalizationRequest(source=encoded_pdf(add_all_features), output_path=None))
-    second = worker.normalize(NormalizationRequest(source=first.artifact, output_path=None))
+    first = worker.normalize(source=encoded_pdf(add_all_features), output_path=None)
+    second = worker.normalize(source=first.data, output_path=None)
     assert second.outcome == "no_change"
-    assert second.artifact is first.artifact
+    assert second.data is first.data
 
 
 @pytest.mark.parametrize("source", [b"", b"not a PDF", b"%PDF-1.7\ninvalid"])
 def test_malformed_pdf_is_decode_failure(source, tmp_path):
-    result = PdfActiveContentSanitizer().normalize(NormalizationRequest(
-        source=source, output_path=tmp_path / "output.pdf",
-    ))
-    assert result.artifact is None
+    result = PdfActiveContentSanitizer().normalize(source=source, output_path=tmp_path / "output.pdf")
+    assert result.data is result.path is None
     assert result.report.issues[0].code == PdfActiveContentFinding.DECODE_FAILED
     assert not list(tmp_path.iterdir())
 
@@ -203,11 +189,9 @@ def test_malformed_targeted_structure_produces_no_output(malformed, tmp_path):
         else:
             document.pages[0].obj.Annots = pikepdf.Array([annotation(document, A=pikepdf.Array([]))])
 
-    result = PdfActiveContentSanitizer().normalize(NormalizationRequest(
-        source=encoded_pdf(configure), output_path=tmp_path / "output.pdf",
-    ))
+    result = PdfActiveContentSanitizer().normalize(source=encoded_pdf(configure), output_path=tmp_path / "output.pdf")
     assert result.outcome == "failed"
-    assert result.artifact is None
+    assert result.data is result.path is None
     assert result.report.issues[0].code == PdfActiveContentFinding.SANITIZATION_FAILED
     assert not list(tmp_path.iterdir())
 
@@ -224,34 +208,24 @@ def test_malformed_annotation_collection_at_removal_boundary():
 
 
 def test_password_is_not_used_to_duplicate_pdf_access_work(tmp_path):
-    result = PdfActiveContentSanitizer().normalize(NormalizationRequest(
-        source=Artifact(data=encoded_pdf(add_all_features, encrypted="open-me"), password="open-me"),   # ggignore: synthetic PDF fixture password.
-        output_path=tmp_path / "output.pdf",
-    ))
-    assert result.artifact is None
+    result = PdfActiveContentSanitizer().normalize(source=encoded_pdf(add_all_features, encrypted="open-me"), output_path=tmp_path / "output.pdf")
+    assert result.data is result.path is None
     assert result.report.issues[0].code == PdfActiveContentFinding.PASSWORD_REQUIRED
     assert "open-me" not in result.report.model_dump_json()
     assert not list(tmp_path.iterdir())
 
 
 def test_pdf_access_output_feeds_sanitizer():
-    accessible = PdfDecryptionNormalizer().normalize(NormalizationRequest(
-        source=Artifact(data=encoded_pdf(add_all_features, encrypted="open-me"), password="open-me"),   # ggignore: synthetic PDF fixture password.
-        output_path=None,
-    ))
-    result = PdfActiveContentSanitizer().normalize(NormalizationRequest(
-        source=accessible.artifact, output_path=None,
-    ))
+    accessible = PdfDecryptionNormalizer().normalize(source=encoded_pdf(add_all_features, encrypted="open-me"), password="open-me", output_path=None)   # ggignore: synthetic PDF fixture password.
+    result = PdfActiveContentSanitizer().normalize(source=accessible.data, output_path=None)
     assert result.outcome == "changed"
     assert result.report.page_count == 2
 
 
 def test_empty_password_pdf_can_be_sanitized():
-    result = PdfActiveContentSanitizer().normalize(NormalizationRequest(
-        source=encoded_pdf(add_all_features, encrypted=""), output_path=None,
-    ))
+    result = PdfActiveContentSanitizer().normalize(source=encoded_pdf(add_all_features, encrypted=""), output_path=None)
     assert result.outcome == "changed"
-    with pikepdf.Pdf.open(BytesIO(result.artifact.read_bytes())) as actual:
+    with pikepdf.Pdf.open(BytesIO(result.read_bytes())) as actual:
         assert not actual.is_encrypted
 
 
@@ -264,14 +238,14 @@ def test_failed_save_cleanup(error, monkeypatch, tmp_path):
         raise error
 
     monkeypatch.setattr(pikepdf.Pdf, "save", broken_save)
-    request = NormalizationRequest(source=data, output_path=tmp_path / "output.pdf")
+    request = dict(source=data, output_path=tmp_path / "output.pdf")
     if isinstance(error, OSError):
         with pytest.raises(OSError) as caught:
-            PdfActiveContentSanitizer().normalize(request)
+            PdfActiveContentSanitizer().normalize(**request)
         assert caught.value is error
     else:
-        result = PdfActiveContentSanitizer().normalize(request)
-        assert result.artifact is None
+        result = PdfActiveContentSanitizer().normalize(**request)
+        assert result.data is result.path is None
         assert result.report.issues[0].code == PdfActiveContentFinding.ENCODE_FAILED
         assert result.report.removals == {}
         assert "private" not in result.report.model_dump_json()
@@ -282,9 +256,7 @@ def test_existing_destination_not_overwritten(tmp_path):
     destination = tmp_path / "existing.pdf"
     destination.write_bytes(b"keep")
     with pytest.raises(FileExistsError):
-        PdfActiveContentSanitizer().normalize(NormalizationRequest(
-            source=encoded_pdf(add_all_features), output_path=destination,
-        ))
+        PdfActiveContentSanitizer().normalize(source=encoded_pdf(add_all_features), output_path=destination)
     assert destination.read_bytes() == b"keep"
 
 
@@ -295,10 +267,8 @@ def test_signature_fields_not_removed_to_hide_rewrite():
             document.make_indirect(pikepdf.Dictionary(FT=pikepdf.Name.Sig, T=pikepdf.String("Signature"))),
         ]))
 
-    result = PdfActiveContentSanitizer().normalize(NormalizationRequest(
-        source=encoded_pdf(configure), output_path=None,
-    ))
-    with pikepdf.Pdf.open(BytesIO(result.artifact.read_bytes())) as actual:
+    result = PdfActiveContentSanitizer().normalize(source=encoded_pdf(configure), output_path=None)
+    with pikepdf.Pdf.open(BytesIO(result.read_bytes())) as actual:
         assert str(actual.Root.AcroForm.Fields[0].FT) == "/Sig"
     # Presence is not cryptographic signature validity; the worker makes no such claim.
 
@@ -309,12 +279,9 @@ def test_worker_contract_and_shared_settings():
     assert worker.name == "normalization_pdf_active_content"
     assert not hasattr(worker, "implementation")
     assert not hasattr(worker, "version")
-    with pytest.raises(TypeError, match="NormalizationRequest"):
+    with pytest.raises(TypeError, match="source must be a path"):
         worker.normalize({})
-    result = worker.normalize(NormalizationRequest(
-        source=Artifact(data=encoded_pdf(), password="unused-secret"), output_path=None,
-        declared_encoding="ascii",
-    ))
+    result = worker.normalize(source=encoded_pdf(), output_path=None)
     assert result.outcome == "no_change"
     assert "unused-secret" not in repr(result)
 

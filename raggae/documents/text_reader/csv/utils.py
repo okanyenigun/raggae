@@ -1,34 +1,8 @@
-"""CSV findings shared by the CSV reader family.
-
-The record framing moved to ``raggae.documents.shared.csv_text``, shared with the CSV
-table extractor; it is imported back here so this import path keeps working.
-"""
+"""CSV findings shared by the CSV reader family."""
 
 from collections.abc import Sequence
 from ..models import FindingCode, TextBlock, TextReadFinding, TextReadResult
-from ...shared.csv_text import (
-    CsvParseError,
-    CsvRow,
-    column_label,
-    parsed_rows,
-    require_delimiter,
-    require_header,
-    unique_names,
-)
-
-__all__ = [
-    "CsvParseError",
-    "CsvRow",
-    "column_label",
-    "empty_finding",
-    "mismatch_finding",
-    "parse_finding",
-    "parsed_rows",
-    "require_delimiter",
-    "require_header",
-    "stopped",
-    "unique_names",
-]
+from ...shared.csv_text import CsvParseError, CsvRow
 
 
 def _fields(count: int) -> str:

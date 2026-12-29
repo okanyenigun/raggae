@@ -19,7 +19,7 @@ from raggae.documents.layout_analysis.models import (
     HtmlElementLocation,
 )
 from raggae.documents.layout_analysis.region_discovery.html import HtmlLayoutAnalyzer
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.text_reader import HtmlTextReader, TextReader, TextReadResult
 
 
@@ -425,7 +425,7 @@ def test_inner_selected_region_owns_its_text(page_layout):
 
 
 def test_selecting_all_regions_returns_each_text_once(page_layout):
-    result = read(PAGE, layout=page_layout)
+    result = read(PAGE, layout=page_layout, region_ids=[r.id for r in page_layout.regions])
     assert result.outcome == "partial"  # The button region cannot be read.
     joined = "\n".join(texts(result))
     for piece in (
@@ -475,7 +475,7 @@ def test_unsupported_region_is_rejected(page_layout):
 
 def test_image_region_without_alt_is_an_empty_read():
     layout = html_layout(((0,), "img", "image"))
-    result = read("<img src='x.png'>", layout=layout)
+    result = read("<img src='x.png'>", layout=layout, region_ids=["r1"])
     assert result.outcome == "success" and not result.blocks
     assert [(f.code, f.region_id) for f in result.findings] == [("empty", "r1")]
 

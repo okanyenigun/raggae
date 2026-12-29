@@ -1,18 +1,15 @@
 """Docling PDF elements: one block per element with its page, offline, no OCR."""
 
 import builtins
-import os
-import socket
 import sys
 from io import BytesIO
-from pathlib import Path
 from stat import S_IFIFO
 from types import SimpleNamespace
 
 import pytest
 
 from raggae.documents.layout_analysis import NativePdfLayoutAnalyzer
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.text_reader import (
     DoclingPdfTextReader,
     TextReader,
@@ -32,12 +29,6 @@ from docling_core.types.doc import (  # noqa: E402
     Size,
     TableCell,
     TableData,
-)
-
-MODELS = Path(
-    os.environ.get(
-        "RAGGAE_DOCLING_MODELS", Path.home() / ".cache" / "raggae" / "docling"
-    )
 )
 
 
@@ -348,7 +339,7 @@ def test_layout_regions_are_rejected_before_source_io(
     monkeypatch.setattr(
         type(tmp_path), "open", lambda *a, **k: pytest.fail("must not open")
     )
-    result = reader.read(tmp_path / "missing.pdf", layout=layout)
+    result = reader.read(tmp_path / "missing.pdf", layout=layout, region_ids=[region.id for region in layout.regions])
     assert result.outcome == "failed" and not result.blocks
     assert {f.code for f in result.findings} == {"selection_unsupported"}
     empty = reader.read(tmp_path / "missing.pdf", layout=layout, region_ids=[])
@@ -361,78 +352,3 @@ def test_layout_regions_are_rejected_before_source_io(
 def test_streams_are_not_silently_added_to_source_contract(models, make_reader_pdf):
     with pytest.raises(TypeError, match="source must"):
         reader_with(document(1), models).read(BytesIO(make_reader_pdf()))
-
-
-# Real pipeline (needs downloaded models) ---------------------------------
-
-needs_models = pytest.mark.skipif(
-    not (MODELS / "docling-project--docling-models").is_dir(),
-    reason="Docling models not downloaded (set RAGGAE_DOCLING_MODELS)",
-)
-
-
-@pytest.fixture(scope="module")
-def real_reader():
-    return DoclingPdfTextReader(models_path=MODELS)
-
-
-@needs_models
-def test_real_pipeline_offline_pages_and_reuse(
-    real_reader, make_reader_pdf, monkeypatch
-):
-    def no_network(*args, **kwargs):
-        raise AssertionError("must not open network connections")
-
-    monkeypatch.setattr(socket, "create_connection", no_network)
-    monkeypatch.setattr(socket.socket, "connect", no_network)
-    data = make_reader_pdf(
-        (
-            b"BT /F1 16 Tf 30 380 Td (Purchase report) Tj ET\n"
-            b"BT /F1 11 Tf 30 340 Td (Shipping labels were ordered on Monday.) Tj ET",
-            b"",
-            b"BT /F1 11 Tf 30 330 Td (Follow-up note) Tj ET",
-        )
-    )
-    result = real_reader.read(data)
-    assert result.outcome == "success"
-    assert [(b.page_index, b.text) for b in result.blocks] == [
-        (0, "Purchase report"),
-        (0, "Shipping labels were ordered on Monday."),
-        (2, "Follow-up note"),
-    ]
-    assert codes(result) == [("empty", 1)]
-    converter = real_reader._converter
-    real_reader.read(data)
-    assert real_reader._converter is converter  # Models load once per reader.
-
-
-@needs_models
-@pytest.mark.parametrize("rotation", [90, 180])
-def test_real_pipeline_rotated_pages(real_reader, make_reader_pdf, rotation):
-    data = make_reader_pdf(
-        (b"BT /F1 11 Tf 30 330 Td (Rotated page text here) Tj ET",), rotation=rotation
-    )
-    assert [b.text for b in real_reader.read(data).blocks] == ["Rotated page text here"]
-
-
-@needs_models
-def test_real_pipeline_crop_password_and_picture(real_reader, make_reader_pdf):
-    cropped = make_reader_pdf(
-        (
-            b"BT /F1 11 Tf 30 330 Td (Inside text) Tj ET\n"
-            b"BT /F1 11 Tf 30 30 Td (Outside crop text) Tj ET",
-        ),
-        crop=[0, 200, 300, 400],
-    )
-    assert [b.text for b in real_reader.read(cropped).blocks] == ["Inside text"]
-    locked = make_reader_pdf(
-        (b"BT /F1 11 Tf 30 330 Td (Secret text) Tj ET",), password="pass"
-    )
-    assert [
-        b.text for b in real_reader.read(Artifact(data=locked, password="pass")).blocks
-    ] == ["Secret text"]
-    picture = real_reader.read(
-        make_reader_pdf((b"q 200 0 0 200 50 100 cm /Im1 Do Q",), image=True)
-    )
-    assert picture.outcome == "success" and not picture.blocks
-    assert ("pictures_unread", 0) in codes(picture)

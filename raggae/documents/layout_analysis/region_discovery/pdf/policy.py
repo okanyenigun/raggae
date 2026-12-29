@@ -4,7 +4,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class PdfLayoutPolicy(BaseModel):
-    """Native PDF layout limits."""
+    """Native PDF layout limits, and whether to look for tables on scanned pages."""
 
     model_config = ConfigDict(
         frozen=True, strict=True, extra="forbid", allow_inf_nan=False
@@ -23,7 +23,12 @@ class PdfLayoutPolicy(BaseModel):
     )
 
     max_objects_per_page: int = Field(
-        default=10000,
+        default=100_000,
         gt=0,
-        description="Maximum parsed objects on one PDF page before region analysis is skipped.",
+        description="Maximum parsed objects on one PDF page. Above it, tables and drawn figures are not looked for; with more characters and stored pictures than this, the page has no regions.",
+    )
+
+    scanned_tables: bool = Field(
+        default=False,
+        description="Look for tables drawn with lines on scanned pages, in the picture of the page. Needs raggae[table-ocr].",
     )

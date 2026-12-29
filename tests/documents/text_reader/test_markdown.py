@@ -15,7 +15,7 @@ from raggae.documents.layout_analysis import (
     LayoutSurface,
     PdfPageLocation,
 )
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.text_reader import MarkdownTextReader, TextReader, TextReadResult
 
 
@@ -267,43 +267,22 @@ def test_text_beyond_former_reader_limits_is_not_truncated(backend):
 
 
 @pytest.mark.parametrize("selection", [None, ("first",), ["second", "first"]])
-def test_region_requests_reject_without_io_or_whole_document_fallback(
-    tmp_path, monkeypatch, layout, selection
-):
-    def forbidden(*args, **kwargs):
-        raise AssertionError("Unsupported selection must not access source or parser")
-
-    monkeypatch.setattr(Path, "stat", forbidden)
-    monkeypatch.setattr(Path, "open", forbidden)
-    result = MarkdownTextReader().read(
-        tmp_path / "missing.md", layout=layout, region_ids=selection
-    )
+def test_regions_of_another_format_are_refused(layout, selection):
+    result = MarkdownTextReader().read(b"# Hello", layout=layout, region_ids=selection)
     assert result.outcome == "failed" and not result.blocks
-    expected = ("first", "second") if selection is None else tuple(selection)
-    assert tuple(f.region_id for f in result.findings) == expected
-    assert all(f.code == "selection_unsupported" for f in result.findings)
+    expected = selection or ("first", "second")
+    assert [(f.code, f.region_id) for f in result.findings] == [
+        ("selection_unsupported", identifier) for identifier in expected
+    ]
 
 
 @pytest.mark.parametrize("selection", [(), []])
-def test_a_layout_is_refused_without_io_even_when_nothing_is_selected(
-    tmp_path, layout, selection
-):
+def test_an_empty_selection_reads_nothing_and_opens_nothing(tmp_path, layout, selection):
     result = MarkdownTextReader().read(
         tmp_path / "missing.md", layout=layout, region_ids=selection
     )
-    assert result.outcome == "failed" and not result.blocks
-    assert [(f.code, f.region_id) for f in result.findings] == [
-        ("selection_unsupported", None)
-    ]
-
-
-def test_a_map_without_regions_is_refused_too(tmp_path, layout):
-    empty = LayoutAnalysisResult(outcome="success", surfaces=layout.surfaces)
-    result = MarkdownTextReader().read(tmp_path / "missing.md", layout=empty)
-    assert result.outcome == "failed" and not result.blocks
-    assert [(f.code, f.region_id) for f in result.findings] == [
-        ("selection_unsupported", None)
-    ]
+    assert result.outcome == "success" and not result.blocks
+    assert [f.code for f in result.findings] == ["nothing_selected"]
 
 
 @pytest.mark.parametrize(

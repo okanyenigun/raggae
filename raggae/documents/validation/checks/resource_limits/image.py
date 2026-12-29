@@ -1,6 +1,8 @@
+import asyncio
 import warnings
 from pathlib import Path
 from PIL import Image
+from typing import Any
 from .policy import ImageLimits, ResourceFinding
 from ..utils import (
     require_path,
@@ -19,10 +21,24 @@ class ImageResourceProbe:
     This is the whole point for images: a 40 KB file can declare 60,000 × 60,000
     pixels, which costs roughly 14 GB to decode. The declaration is in the header,
     so refusing it costs a header read.
+
+    Configure it with an ``ImageLimits``, or with the policy's fields as keywords
+    (``ImageResourceProbe(max_pixels=50_000_000)``), not both.
     """
 
-    def __init__(self, policy: ImageLimits | None = None) -> None:
-        self._policy = policy or ImageLimits()
+    def __init__(self, policy: ImageLimits | None = None, **settings: Any) -> None:
+        if policy is not None and settings:
+            raise TypeError("pass an ImageLimits or its fields as keywords, not both")
+        self._policy = policy if policy is not None else ImageLimits(**settings)
+
+    async def check_async(
+        self,
+        path: Path,
+        detected_format: str | None = None,
+        password: str | None = None,
+    ) -> CheckOutcome:
+        """``check``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.check, path, detected_format, password)
 
     def check(
         self,

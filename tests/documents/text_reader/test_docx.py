@@ -23,7 +23,7 @@ from raggae.documents.layout_analysis.models import (
     DocxElementLocation,
 )
 from raggae.documents.layout_analysis.region_discovery.docx import DocxLayoutAnalyzer
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.text_reader import DocxTextReader, TextReader, TextReadResult
 
 NS = nsdecls("w", "wp", "a", "pic", "r")
@@ -296,7 +296,7 @@ def test_vml_picture_alt_text_is_read():
     assert texts(read(document)) == ["Old legacy logo"]
 
 
-def test_text_boxes_are_skipped_with_a_finding():
+def test_text_boxes_are_read_after_the_paragraph_they_are_in():
     document = with_body(
         para(run("Main text") + text_box("Fragile", descr="should not appear")),
         para(
@@ -306,9 +306,9 @@ def test_text_boxes_are_skipped_with_a_finding():
     )
     result = read(document)
     assert result.outcome == "success"
-    assert texts(result) == ["Main text"]
-    assert codes(result) == ["text_boxes_unread"]
-    assert "Fragile" not in result.model_dump_json()
+    assert texts(result) == ["Main text", "Fragile", "VML box"]
+    assert not result.findings
+    assert "should not appear" not in result.model_dump_json()
 
 
 def test_alternate_content_reads_the_choice_once():
@@ -512,9 +512,18 @@ def test_image_region_owns_its_alt_text(report):
     assert by_region(alone) == {paragraph.id: "See wiring diagram below."}
 
 
-def test_selecting_all_regions_returns_each_text_once(report):
+def test_without_ids_tables_and_pictures_are_left_to_their_extractors(report):
     data, layout = report
     result = DocxTextReader().read(data, layout=layout)
+    read = by_region(result)
+    assert region(layout, "table").id not in read and region(layout, "image").id not in read
+    assert "Motor | 2" not in "\n".join(texts(result))
+    assert read[region(layout, "unknown").id] == "Control"
+
+
+def test_selecting_all_regions_returns_each_text_once(report):
+    data, layout = report
+    result = DocxTextReader().read(data, layout=layout, region_ids=[r.id for r in layout.regions])
     assert result.outcome == "success"
     joined = "\n".join(texts(result))
     for piece in (
@@ -589,7 +598,7 @@ def test_unsupported_elements_and_text_boxes_are_rejected_as_regions():
     result = DocxTextReader().read(data, layout=layout)
     assert result.outcome == "failed" and not result.blocks
     assert codes(result) == ["selection_unsupported"] * 3
-    assert result.findings[0].message == "Text boxes are not read."
+    assert result.findings[0].message == "A text box is read by the paragraphs and tables inside it."
 
 
 def test_fallback_representation_is_rejected_as_a_region():

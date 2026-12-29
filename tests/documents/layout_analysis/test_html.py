@@ -17,9 +17,9 @@ from bs4.element import Tag
 from raggae.documents.layout_analysis import (
     DocxElementLocation, GeometricReadingOrderResolver, HtmlDocumentLocation,
     HtmlElementLocation, HtmlLayoutAnalyzer, LayoutAnalysisResult,
-    LayoutAnalyzer, LayoutRegion, LayoutSurface,
+    RegionAnalyzer, LayoutRegion, LayoutSurface,
 )
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 
 
 SOURCE = b'''<!doctype html>
@@ -57,7 +57,7 @@ def test_all_public_inputs_share_immutable_serializable_map(tmp_path, source_kin
     assert "fixture.png" not in result.model_dump_json()
     assert "not extracted" not in result.model_dump_json()
     assert LayoutAnalysisResult.model_validate_json(result.model_dump_json()) == result
-    assert isinstance(worker, LayoutAnalyzer) and worker.name == "layout_analysis_html"
+    assert isinstance(worker, RegionAnalyzer) and worker.name == "layout_analysis_html"
     assert path.read_bytes() == SOURCE
     assert GeometricReadingOrderResolver().resolve_order(result).outcome == "not_applicable"
 

@@ -1,10 +1,12 @@
 """Tables declared in an HTML document, with BeautifulSoup."""
 
+import asyncio
 import re
 import warnings
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, get_args
+from .looks import filled
 from ..models import (
     ExtractedTable,
     TableCell,
@@ -17,6 +19,7 @@ from ..utils import (
     finding,
     finish,
     nothing_selected,
+    picture_regions,
     read_source,
     select_table_regions,
 )
@@ -25,7 +28,7 @@ from ...layout_analysis.models import (
     LayoutAnalysisResult,
     LayoutRegion,
 )
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact
 from ...normalization.models import TextEncoding
 from ...shared.html_text import (
     SKIPPED,
@@ -35,6 +38,7 @@ from ...shared.html_text import (
     resolve,
     visible_in,
 )
+from ...shared.header_rows import FilledCell, header_rows
 from ...shared.sources import as_artifact
 from ...text_reader.models import FindingCode
 
@@ -46,8 +50,10 @@ class HtmlTableExtractor:
     an ``ExtractedTable`` with ``method="declared"`` and ``page_index=0``,
     its grid built as a browser builds it: ``colspan`` and ``rowspan`` become
     spans (``rowspan="0"`` reaches the end of its row group, and no span goes
-    past it), ``<th>`` cells are header cells, and ``caption`` is the first
-    ``<caption>``. Rows come in source order, from ``<thead>``, ``<tbody>``,
+    past it), ``<th>`` cells and the cells of ``<thead>`` are header cells, and
+    ``caption`` is the first ``<caption>``. Without a header row, the first row
+    holds header cells if it is bold or coloured unlike the row below, in its own
+    markup, with the row of names under a merged one. Rows come in source order, from ``<thead>``, ``<tbody>``,
     and ``<tfoot>`` alike. Short rows are not padded and empty rows are kept.
     A cell whose span would run into another cell is shortened
     (``span_shortened``).
@@ -122,6 +128,18 @@ class HtmlTableExtractor:
     def name(self) -> str:
         return "table_extractor_html"
 
+    async def extract_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TableExtractResult:
+        """``extract``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.extract, source, layout=layout, region_ids=region_ids
+        )
+
     def extract(
         self,
         source: Path | str | bytes | Artifact,
@@ -156,7 +174,7 @@ class HtmlTableExtractor:
                 document = BeautifulSoup(text, "html.parser")
             if selected is None:
                 return self._standalone(document)
-            return self._regions(document, selected)
+            return self._regions(document, selected, picture_regions(layout))
         except RecursionError:
             return failure(
                 self.name,
@@ -180,14 +198,22 @@ class HtmlTableExtractor:
             )
         for element in found:
             HtmlTableExtractor._read(
-                element, None, frozenset(), tables, findings, notes
+                element, None, frozenset(), {}, tables, findings, notes
             )
         findings.extend(HtmlTableExtractor._note(code, None) for code in sorted(notes))
         return finish(self.name, tables, findings, 1, self._INFORMATIONAL)
 
     def _regions(
-        self, document: Any, selected: tuple[LayoutRegion, ...]
+        self,
+        document: Any,
+        selected: tuple[LayoutRegion, ...],
+        drawn: tuple[LayoutRegion, ...],
     ) -> TableExtractResult:
+        pictures = {
+            id(resolve(document, region.location.child_indexes)): region.id
+            for region in drawn
+            if isinstance(region.location, HtmlElementLocation)
+        }
         findings: list[TableExtractFinding] = []
         resolved: list[tuple[LayoutRegion, Any]] = []
         for region in selected:
@@ -255,7 +281,7 @@ class HtmlTableExtractor:
                 )
             for table in found:
                 HtmlTableExtractor._read(
-                    table, region.id, excluded, tables, findings, notes
+                    table, region.id, excluded, pictures, tables, findings, notes
                 )
             findings.extend(
                 HtmlTableExtractor._note(code, region.id) for code in sorted(notes)
@@ -303,11 +329,12 @@ class HtmlTableExtractor:
         element: Any,
         region_id: str | None,
         excluded: frozenset[int],
+        pictures: dict[int, str],
         tables: list[ExtractedTable],
         findings: list[TableExtractFinding],
         notes: set[TableFindingCode],
     ) -> None:
-        table = HtmlTableExtractor._grid(element, region_id, excluded, notes)
+        table = HtmlTableExtractor._grid(element, region_id, excluded, pictures, notes)
         if table is None:
             findings.append(
                 finding(
@@ -325,6 +352,7 @@ class HtmlTableExtractor:
         table: Any,
         region_id: str | None,
         excluded: frozenset[int],
+        pictures: dict[int, str],
         notes: set[TableFindingCode],
     ) -> ExtractedTable | None:
         """The table's grid, as the HTML table model places cells; None without text."""
@@ -343,7 +371,9 @@ class HtmlTableExtractor:
                 group_end[index] = group_end[index + 1]
         busy: list[int] = []  # Per column, the last row a placed cell covers.
         cells: list[TableCell] = []
+        elements: list[Tag] = []
         for y, row in enumerate(rows):
+            in_head = row.parent is not None and row.parent.name == "thead"
             row_elsewhere = HtmlTableExtractor._elsewhere(row, table, excluded)
             x = 0
             for cell in row.children:
@@ -377,10 +407,16 @@ class HtmlTableExtractor:
                 busy.extend([-1] * (x + width - len(busy)))
                 for column in range(x, x + width):
                     busy[column] = last
+                images: tuple[str, ...] = ()
                 if row_elsewhere or id(cell) in excluded:
                     text = ""  # The cell's content belongs to another selected region.
                 else:
                     text = element_text(cell, excluded, read) or ""
+                    images = tuple(
+                        pictures[id(inner)]
+                        for inner in (cell.find_all(True) if pictures else ())
+                        if id(inner) in pictures
+                    )
                     if HtmlTableExtractor._holds_table(cell, excluded):
                         notes.add(TableFindingCode.NESTED_TABLE)
                 cells.append(
@@ -390,18 +426,41 @@ class HtmlTableExtractor:
                         row_span=last - y + 1,
                         column_span=width,
                         text=text,
-                        header=cell.name == "th",
+                        header=in_head or cell.name == "th",
+                        image_region_ids=images,
                     )
                 )
+                elements.append(cell)
                 x += width
         caption = HtmlTableExtractor._caption(table, excluded, read)
         notes.update(TableFindingCode(code.value) for code in read)
         if not any(cell.text.strip() for cell in cells):
             return None
+        column_count = max(cell.column + cell.column_span for cell in cells)
+        if not all(cell.header for cell in cells if cell.row == 0):
+
+            def looks(row: int) -> list[FilledCell]:
+                return [
+                    look
+                    for cell, element in zip(cells, elements)
+                    if cell.row == row
+                    and (
+                        look := filled(
+                            element, cell.column, cell.column_span, cell.row_span
+                        )
+                    )
+                    is not None
+                ]
+
+            headers = header_rows(looks, len(rows), column_count)
+            cells = [
+                cell.model_copy(update={"header": True}) if cell.row < headers else cell
+                for cell in cells
+            ]
         return ExtractedTable(
             cells=tuple(cells),
             row_count=len(rows),
-            column_count=max(cell.column + cell.column_span for cell in cells),
+            column_count=column_count,
             page_index=0,
             region_id=region_id,
             method="declared",

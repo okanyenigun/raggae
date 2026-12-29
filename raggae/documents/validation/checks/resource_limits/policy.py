@@ -42,7 +42,7 @@ def _default_resource_severities() -> dict[str, Severity]:
 class PdfLimits(BaseModel):
     """What a PDF may declare about itself before it is refused."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     max_pages: int = Field(
         default=2_000,
@@ -75,7 +75,7 @@ class PdfLimits(BaseModel):
 class ArchiveLimits(BaseModel):
     """What an OOXML archive may declare about itself before it is refused."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     max_entries: int = Field(
         default=1_000,
@@ -109,7 +109,7 @@ class ArchiveLimits(BaseModel):
 class ImageLimits(BaseModel):
     """What an image may declare about itself before it is refused."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     max_pixels: int = Field(
         default=100_000_000,
@@ -134,7 +134,7 @@ class ImageLimits(BaseModel):
 class TextLimits(BaseModel):
     """What a text document may contain before it is refused."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     max_nesting_depth: int = Field(
         default=100,

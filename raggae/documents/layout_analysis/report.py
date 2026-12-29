@@ -2,7 +2,6 @@
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
 from typing import Self
-
 from .models import LayoutAnalysisResult, LayoutFinding, LayoutOutcome
 from .map_analysis.reading_order.models import ReadingOrderResult
 from .map_analysis.relationships.models import RegionRelationshipResult
@@ -24,7 +23,7 @@ class DocumentLayoutReport(BaseModel):
     )
     reading_order: ReadingOrderResult | None = Field(
         default=None,
-        description="Geometric order suggestions, or None when disabled, inapplicable to the map, or discovery was unusable.",
+        description="Order suggestions: geometric for pages, slides and images; native order or cell position for Word, HTML and Excel. None when disabled or discovery was unusable.",
         examples=[None],
     )
     relationships: RegionRelationshipResult | None = Field(

@@ -1,5 +1,7 @@
+import asyncio
 import os
 from pathlib import Path
+from typing import Any
 from .policy import ContentTypePolicy, ContentTypeFinding
 from ..utils import require_path, normalize_extension
 from ...schemas.result import CheckOutcome, Finding, FactValue
@@ -17,10 +19,19 @@ class SignatureContentTypeDetector:
     Assumes use case 2 has already established the path is a readable regular
     file, and does not re-check it. What it cannot identify, it reports as
     undetermined rather than diagnosing.
+
+    Configure it with a ``ContentTypePolicy``, or with the policy's fields as
+    keywords (``SignatureContentTypeDetector(prefix_bytes=16)``), not both.
     """
 
-    def __init__(self, policy: ContentTypePolicy | None = None) -> None:
-        self._policy = policy or ContentTypePolicy()
+    def __init__(
+        self, policy: ContentTypePolicy | None = None, **settings: Any
+    ) -> None:
+        if policy is not None and settings:
+            raise TypeError(
+                "pass a ContentTypePolicy or its fields as keywords, not both"
+            )
+        self._policy = policy if policy is not None else ContentTypePolicy(**settings)
         self._signatures: tuple[tuple[bytes, str], ...] = (
             (b"\x89PNG\r\n\x1a\n", "png"),
             (b"%PDF-", "pdf"),
@@ -59,6 +70,12 @@ class SignatureContentTypeDetector:
         }
 
     # --- public interface ------------------------------------------------------
+
+    async def check_async(
+        self, path: Path, claimed_extension: str | None = None
+    ) -> CheckOutcome:
+        """``check``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.check, path, claimed_extension)
 
     def check(self, path: Path, claimed_extension: str | None = None) -> CheckOutcome:
         target = require_path(path)

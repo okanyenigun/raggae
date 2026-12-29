@@ -1,11 +1,12 @@
 """Tables found in page images with img2table: rendered PDF pages and image files."""
 
+import asyncio
 import warnings
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
 from io import BytesIO
 from math import isclose, isfinite
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from PIL import Image
 from ..models import (
     ExtractedTable,
@@ -20,18 +21,33 @@ from ..utils import (
     finding,
     finish,
     nothing_selected,
+    picture_regions,
+    pictures_by_cell,
     place_spans,
     read_source,
     select_table_regions,
 )
 from ...layout_analysis.models import LayoutAnalysisResult, LayoutRegion, LayoutSurface
-from ...normalization.artifacts import Artifact
+from ...shared.pdfium import PDFIUM
+from ...shared.artifacts import Artifact, password_message
 from ...shared.pages import ImageFrames, Pages, PdfPages
-from ...shared.pdf_geometry import Box, assemble, inside, pdf_box, user_unit, visible_crop
+from ...shared.pdf_geometry import (
+    Box,
+    assemble,
+    inside,
+    pdf_box,
+    user_unit,
+    visible_crop,
+)
+from ...shared.scans import before_turning, skew, turned
 from ...shared.sources import as_artifact
-from ...text_reader.ocr.base import OcrService
+from ...text_reader.ocr.services import CellGrid, OcrService, TableOcrService
 
 type PixelBox = tuple[int, int, int, int]
+# A picture to recognize: a cell's, with None, or a whole table's, with its cells.
+type _Request = tuple[Image.Image, CellGrid | None]
+# The extraction: yields each request, is sent the cell's text or the table's texts, returns T.
+type _Steps[T] = Generator[_Request, Any, T]
 
 # Image files read here, by Pillow's format name (MPO is a JPEG with extra pictures).
 _IMAGE_FORMATS = frozenset({"PNG", "JPEG", "MPO", "TIFF"})
@@ -53,9 +69,13 @@ class Img2TableExtractor:
     Cell text never comes from img2table. Without ``service``, a PDF cell holds
     the PDF's stored characters whose centres lie in it, put together as
     ``PdfiumTextReader`` puts them together. With ``service`` (an
-    ``OcrService``), every cell's picture is recognized by it, PDF or image:
-    one call per cell. An image file has no stored text, so it needs a service.
-    A failing service leaves the cell empty (``ocr_failed``). A grid with no
+    ``OcrService``), the text is recognized by it, PDF or image, and a page or area
+    that is up to 10 degrees crooked is made straight first. A ``TableOcrService``,
+    such as ``LLMOcrService`` or ``TesseractOcrService``, reads a whole table in one
+    call; when it sees another number of rows or columns than the lines make, the table
+    is not returned (``grid_mismatch``). Any other service reads one cell per call.
+    An image file has no stored text, so it needs a service. A cell the service
+    cannot read is left empty (``ocr_failed``). A grid with no
     text is not returned (``empty_table``); a source without tables gets
     ``empty``.
 
@@ -84,7 +104,9 @@ class Img2TableExtractor:
         borderless: bool = False,
     ) -> None:
         if service is not None and not isinstance(service, OcrService):
-            raise TypeError("service must provide recognize(image) -> str, or be None")
+            raise TypeError(
+                "service must provide recognize(image) and recognize_async(image) -> str, or be None"
+            )
         if (
             isinstance(dpi, bool)
             or not isinstance(dpi, (int, float))
@@ -102,6 +124,56 @@ class Img2TableExtractor:
     def name(self) -> str:
         return "table_extractor_img2table"
 
+    async def extract_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TableExtractResult:
+        """``extract``, awaiting the service's async methods; the rest runs in a worker thread."""
+        steps = self._steps(source, layout, region_ids)
+        try:
+            done, value = await asyncio.to_thread(self._resume, steps, None, None)
+            while not done:
+                assert self._service is not None
+                try:
+                    picture, cells = value
+                    if cells is None:
+                        text = await self._service.recognize_async(picture)
+                    else:
+                        text = await cast(
+                            TableOcrService, self._service
+                        ).recognize_table_async(picture, cells)
+                except Exception as error:  # noqa: BLE001
+                    done, value = await asyncio.to_thread(
+                        self._resume, steps, None, error
+                    )
+                else:
+                    done, value = await asyncio.to_thread(
+                        self._resume, steps, text, None
+                    )
+            return value
+        finally:
+            steps.close()
+
+    @staticmethod
+    def _resume(
+        steps: _Steps[TableExtractResult], text: Any, error: Exception | None
+    ) -> tuple[bool, Any]:
+        """Send the text (or throw the service's error) and run to the next request or the end.
+
+        Returns (done, request or result): a finished generator's StopIteration
+        cannot cross a thread's future, so the end comes back as a value.
+        """
+        try:
+            if error is not None:
+                return False, steps.throw(error)
+            # A generator's first send must be None, before it has yielded anything.
+            return False, steps.send(text)
+        except StopIteration as finished:
+            return True, finished.value
+
     def extract(
         self,
         source: Path | str | bytes | Artifact,
@@ -109,6 +181,35 @@ class Img2TableExtractor:
         layout: LayoutAnalysisResult | None = None,
         region_ids: Sequence[str] | None = None,
     ) -> TableExtractResult:
+        steps = self._steps(source, layout, region_ids)
+        try:
+            picture, cells = next(steps)
+            while True:
+                assert self._service is not None
+                try:
+                    if cells is None:
+                        text = self._service.recognize(picture)
+                    else:
+                        text = cast(TableOcrService, self._service).recognize_table(
+                            picture, cells
+                        )
+                # The service is injected; its failure goes back to the cell or table.
+                except Exception as error:  # noqa: BLE001
+                    picture, cells = steps.throw(error)
+                else:
+                    picture, cells = steps.send(text)
+        except StopIteration as done:
+            return done.value
+        finally:
+            steps.close()
+
+    def _steps(
+        self,
+        source: Path | str | bytes | Artifact,
+        layout: LayoutAnalysisResult | None,
+        region_ids: Sequence[str] | None,
+    ) -> _Steps[TableExtractResult]:
+        """The extraction, written once for both methods: yields each request to the service, is sent its answer."""
         artifact = as_artifact(source)
         selected = select_table_regions(layout, region_ids)
         if selected == ():
@@ -143,7 +244,11 @@ class Img2TableExtractor:
             pages, units = frames, []
         surfaces = {} if layout is None else {s.id_: s for s in layout.surfaces}
         try:
-            return self._read(pages, document, units, selected, surfaces)
+            return (
+                yield from self._read(
+                    pages, document, units, selected, surfaces, picture_regions(layout)
+                )
+            )
         finally:
             pages.close()
 
@@ -156,31 +261,39 @@ class Img2TableExtractor:
         import pikepdf
         import pypdfium2 as pdfium
 
-        try:
-            document = pdfium.PdfDocument(data, password=password)
-        except pdfium.PdfiumError:
-            # PDFium's error code can be stale; ask pikepdf why the file did not open.
-            return failure(self.name, *Img2TableExtractor._refusal(data, password))
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", UserWarning)
-                with pikepdf.Pdf.open(BytesIO(data), password=password or "") as pdf:
-                    units = [
-                        user_unit(page.obj.get("/UserUnit", 1)) for page in pdf.pages
-                    ]
-            if len(units) != len(document):
-                raise ValueError("page count mismatch")
-        except (pikepdf.PdfError, ValueError, TypeError, KeyError):
-            document.close()
-            return failure(
-                self.name, TableFindingCode.DECODE_FAILED, "PDF could not be opened."
-            )
-        if not len(document):
-            document.close()
-            return failure(
-                self.name, TableFindingCode.NO_PAGES, "PDF contains no usable pages."
-            )
-        return document, units
+        with PDFIUM:
+            try:
+                document = pdfium.PdfDocument(data, password=password)
+            except pdfium.PdfiumError:
+                # PDFium's error code can be stale; ask pikepdf why the file did not open.
+                return failure(self.name, *Img2TableExtractor._refusal(data, password))
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    with pikepdf.Pdf.open(
+                        BytesIO(data), password=password or ""
+                    ) as pdf:
+                        units = [
+                            user_unit(page.obj.get("/UserUnit", 1))
+                            for page in pdf.pages
+                        ]
+                if len(units) != len(document):
+                    raise ValueError("page count mismatch")
+            except (pikepdf.PdfError, ValueError, TypeError, KeyError):
+                document.close()
+                return failure(
+                    self.name,
+                    TableFindingCode.DECODE_FAILED,
+                    "PDF could not be opened.",
+                )
+            if not len(document):
+                document.close()
+                return failure(
+                    self.name,
+                    TableFindingCode.NO_PAGES,
+                    "PDF contains no usable pages.",
+                )
+            return document, units
 
     @staticmethod
     def _refusal(data: bytes, password: str | None) -> tuple[TableFindingCode, str]:
@@ -197,7 +310,7 @@ class Img2TableExtractor:
                 if password
                 else TableFindingCode.PASSWORD_REQUIRED
             )
-            return code, "PDF could not be opened with the supplied password."
+            return code, password_message(password)
         except (pikepdf.PdfError, ValueError, OSError):
             return TableFindingCode.DECODE_FAILED, "PDF could not be opened."
         if pages == 0:
@@ -241,7 +354,8 @@ class Img2TableExtractor:
         units: list[float],
         selected: tuple[LayoutRegion, ...] | None,
         surfaces: dict[str, LayoutSurface],
-    ) -> TableExtractResult:
+        drawn: tuple[LayoutRegion, ...],
+    ) -> _Steps[TableExtractResult]:
         tables: list[ExtractedTable] = []
         findings: list[TableExtractFinding] = []
         completed = 0
@@ -298,9 +412,28 @@ class Img2TableExtractor:
                         index, image, size, regions, surfaces, findings
                     )
                 )
+                here = {region.surface_id for region in regions or ()}
+                scale_x, scale_y = image.width / size[0], image.height / size[1]
+                pictures = [
+                    (
+                        region.id,
+                        (left * scale_x, top * scale_y, right * scale_x, low * scale_y),
+                    )
+                    for region in drawn
+                    if region.surface_id in here and region.bbox is not None
+                    for left, top, right, low in (region.bbox,)
+                ]
                 for region_id, box in scopes:
-                    found = self._page_tables(
-                        image, size, box, characters, index, region_id, tables, findings
+                    found = yield from self._page_tables(
+                        image,
+                        size,
+                        box,
+                        characters,
+                        pictures,
+                        index,
+                        region_id,
+                        tables,
+                        findings,
                     )
                     if found is None:
                         continue
@@ -327,20 +460,25 @@ class Img2TableExtractor:
         size: tuple[float, float],
         box: PixelBox,
         characters: tuple[list[tuple[str, Box]], Any] | None,
+        pictures: list[tuple[str, Box]],
         index: int,
         region_id: str | None,
         tables: list[ExtractedTable],
         findings: list[TableExtractFinding],
-    ) -> bool | None:
+    ) -> _Steps[bool | None]:
         """Find the tables in ``box`` of the page image: whether any was found, or
         None when detection failed."""
         import numpy
         from img2table.tables.image import TableImage
 
-        left, top = box[0], box[1]
+        offset = (box[0], box[1])
         with image.crop(box) as crop:
+            area = crop.convert("RGB")
             try:
-                found = TableImage(img=numpy.array(crop.convert("RGB"))).extract_tables(
+                angle = skew(area) if self._service is not None else 0
+                if angle:
+                    area = turned(area, angle)
+                found = TableImage(img=numpy.array(area)).extract_tables(
                     implicit_rows=False,
                     implicit_columns=False,
                     borderless_tables=self._borderless,
@@ -356,13 +494,23 @@ class Img2TableExtractor:
                     )
                 )
                 return None
-        shortened = failed = False
+        if angle:
+            # The cells are places on the straight picture, not on the page.
+            image, offset = area, (0, 0)
+            pictures = [
+                (identifier, self._moved(picture, box, angle))
+                for identifier, picture in pictures
+            ]
+        shortened = failed = mismatched = False
         for detected in found:
             method: TableExtractMethod = "aligned" if detected._borderless else "ruled"
-            cells, rows, columns, cut, missed = self._grid(
-                detected.extracted_table, (left, top), image, size, characters
+            cells, rows, columns, cut, missed = yield from self._grid(
+                detected.extracted_table, offset, image, size, characters, pictures
             )
             shortened, failed = shortened or cut, failed or missed
+            if cells is None:
+                mismatched = True
+                continue
             if not any(cell.text.strip() for cell in cells):
                 findings.append(
                     finding(
@@ -392,16 +540,35 @@ class Img2TableExtractor:
                     region_id,
                 )
             )
+        if mismatched:
+            findings.append(
+                finding(
+                    TableFindingCode.GRID_MISMATCH,
+                    "The OCR service saw another number of rows or columns than the table's lines make; the table was not returned.",
+                    index,
+                    region_id,
+                )
+            )
         if failed:
             findings.append(
                 finding(
                     TableFindingCode.OCR_FAILED,
-                    "The OCR service failed on some cells; they were left empty.",
+                    "The OCR service could not read some cells; they were left empty.",
                     index,
                     region_id,
                 )
             )
         return bool(found)
+
+    @staticmethod
+    def _moved(picture: Box, area: PixelBox, angle: float) -> Box:
+        """Where a picture on the page is on the area's straightened crop; its size is kept."""
+        left, top, right, bottom = picture
+        middle = ((left + right) / 2 - area[0], (top + bottom) / 2 - area[1])
+        size = (area[2] - area[0], area[3] - area[1])
+        x, y = before_turning(middle, size, -angle)
+        width, height = (right - left) / 2, (bottom - top) / 2
+        return x - width, y - height, x + width, y + height
 
     def _grid(
         self,
@@ -410,23 +577,30 @@ class Img2TableExtractor:
         image: Image.Image,
         size: tuple[float, float],
         characters: tuple[list[tuple[str, Box]], Any] | None,
-    ) -> tuple[list[TableCell], int, int, bool, bool]:
+        pictures: list[tuple[str, Box]],
+    ) -> _Steps[tuple[list[TableCell] | None, int, int, bool, bool]]:
         """Cells from img2table's rows: positions sharing a cell box form one cell.
 
-        Returns the cells, the row and column counts, whether a span was
-        shortened, and whether the OCR service failed on a cell.
+        Returns the cells, or None when the OCR service saw another shape, the row and
+        column counts, whether a span was shortened, and whether the OCR service failed
+        on a cell.
         """
-        boxes: dict[PixelBox, list[tuple[int, int]]] = {}
-        rows = list(table.content.values())
-        for r, row in enumerate(rows):
-            for c, cell in enumerate(row):
-                bbox = cell.bbox
-                key = (
-                    int(bbox.x1) + offset[0],
-                    int(bbox.y1) + offset[1],
-                    int(bbox.x2) + offset[0],
-                    int(bbox.y2) + offset[1],
+        rows: list[list[PixelBox]] = [
+            [
+                (
+                    int(cell.bbox.x1) + offset[0],
+                    int(cell.bbox.y1) + offset[1],
+                    int(cell.bbox.x2) + offset[0],
+                    int(cell.bbox.y2) + offset[1],
                 )
+                for cell in row
+            ]
+            for row in table.content.values()
+        ]
+        columns = max((len(row) for row in rows), default=0)
+        boxes: dict[PixelBox, list[tuple[int, int]]] = {}
+        for r, row in enumerate(rows):
+            for c, key in enumerate(row):
                 boxes.setdefault(key, []).append((r, c))
         anchors = {min(positions): key for key, positions in boxes.items()}
         wanted = {
@@ -438,9 +612,22 @@ class Img2TableExtractor:
         }
         spans, shortened = place_spans(wanted)
         ordered = sorted(spans)
-        texts, failed = self._texts(
-            [anchors[a] for a in ordered], image, size, characters
-        )
+        if isinstance(self._service, TableOcrService):
+            answer = yield from self._whole(rows, image)
+            if answer is None:
+                return None, len(rows), columns, shortened, False
+            # A merged cell's text is at one of its positions.
+            found = [
+                [text for r, c in boxes[anchors[a]] if (text := answer[r][c]) != ""]
+                for a in ordered
+            ]
+            texts = [next((text for text in own if text), "") for own in found]
+            failed = any(own and not text for own, text in zip(found, texts))
+        else:
+            texts, failed = yield from self._texts(
+                [anchors[a] for a in ordered], image, size, characters
+            )
+        images = pictures_by_cell(anchors, pictures)
         cells = [
             TableCell(
                 row=r,
@@ -448,11 +635,38 @@ class Img2TableExtractor:
                 row_span=spans[(r, c)][0],
                 column_span=spans[(r, c)][1],
                 text=text,
+                image_region_ids=images.get((r, c), ()),
             )
             for (r, c), text in zip(ordered, texts)
         ]
-        columns = max((len(row) for row in rows), default=0)
         return cells, len(rows), columns, shortened, failed
+
+    @staticmethod
+    def _whole(
+        rows: list[list[PixelBox]], image: Image.Image
+    ) -> _Steps[list[list[str | None]] | None]:
+        """Each position's text, None where it could not be read, from one call for the whole table.
+
+        None instead when the service saw another number of rows or columns.
+        """
+        boxes = [box for row in rows for box in row]
+        left, top = min(box[0] for box in boxes), min(box[1] for box in boxes)
+        right, bottom = max(box[2] for box in boxes), max(box[3] for box in boxes)
+        cells = [
+            [(a - left, b - top, c - left, d - top) for a, b, c, d in row]
+            for row in rows
+        ]
+        with image.crop((left, top, right, bottom)) as picture:
+            try:
+                answer = yield picture, cells
+            # The service is injected; its failure leaves every cell unread.
+            except Exception:  # noqa: BLE001
+                return [[None for _ in row] for row in rows]
+        if [len(row) for row in answer] != [len(row) for row in rows]:
+            return None
+        return [
+            [None if text is None else text.strip() for text in row] for row in answer
+        ]
 
     def _texts(
         self,
@@ -460,7 +674,7 @@ class Img2TableExtractor:
         image: Image.Image,
         size: tuple[float, float],
         characters: tuple[list[tuple[str, Box]], Any] | None,
-    ) -> tuple[list[str], bool]:
+    ) -> _Steps[tuple[list[str], bool]]:
         """Each cell's text: recognized by the service, or the PDF's stored characters."""
         if self._service is not None:
             texts: list[str] = []
@@ -469,7 +683,7 @@ class Img2TableExtractor:
                 inner = Img2TableExtractor._inset(box)
                 with image.crop(inner) as picture:
                     try:
-                        texts.append(self._service.recognize(picture).strip())
+                        texts.append((yield picture, None).strip())
                     # The service is injected; any failure is reported per area.
                     except Exception:  # noqa: BLE001
                         texts.append("")
@@ -509,22 +723,23 @@ class Img2TableExtractor:
         """The page's stored characters with their PDF-space boxes, and its geometry."""
         import pypdfium2 as pdfium
 
-        page = document[index]
-        try:
-            rotation = page.get_rotation()
-            crop = visible_crop(page.get_mediabox(), page.get_cropbox(), rotation)
-            text = page.get_textpage()
+        with PDFIUM:
+            page = document[index]
             try:
-                chars = [
-                    (text.get_text_range(position, 1), text.get_charbox(position))
-                    for position in range(text.count_chars())
-                ]
+                rotation = page.get_rotation()
+                crop = visible_crop(page.get_mediabox(), page.get_cropbox(), rotation)
+                text = page.get_textpage()
+                try:
+                    chars = [
+                        (text.get_text_range(position, 1), text.get_charbox(position))
+                        for position in range(text.count_chars())
+                    ]
+                finally:
+                    text.close()
+            except (pdfium.PdfiumError, ValueError):
+                return None
             finally:
-                text.close()
-        except (pdfium.PdfiumError, ValueError):
-            return None
-        finally:
-            page.close()
+                page.close()
         return chars, (crop, rotation, unit)
 
     @staticmethod

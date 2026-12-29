@@ -1,10 +1,12 @@
 """Locate declared tables, occupied ranges, merged cells and supported drawings."""
 
+import asyncio
 import warnings
+from collections.abc import Iterator
 from pathlib import Path
 from io import BytesIO
 from stat import S_ISREG
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from zipfile import BadZipFile, ZipFile
 from .policy import XlsxLayoutPolicy
 from ...models import (
@@ -18,14 +20,33 @@ from ...models import (
     XlsxSheetLocation,
 )
 from ...utils import resolve_source
-from ....normalization.artifacts import Artifact
+from ....shared.artifacts import Artifact
+from ....shared.xlsx_tables import map_sheet
+from ....shared.xlsx_text import Box, is_worksheet
+
+if TYPE_CHECKING:
+    from ....shared.xlsx_book import SheetRow, XlsxBook
 
 
 class XlsxLayoutAnalyzer:
-    """Return native sheet locations, not printed pages or semantic reading order."""
+    """Return native sheet locations, not printed pages or semantic reading order.
 
-    def __init__(self, policy: XlsxLayoutPolicy | None = None) -> None:
-        self._policy = policy if policy is not None else XlsxLayoutPolicy()
+    A ``table`` region is a declared Excel table, or a block of touching filled cells
+    with at least two rows and two columns; an empty row or column separates two
+    tables. A ``caption`` region is a table's title: a lone text on top of the table,
+    or above it with one empty row between. Other filled cells are ``unknown``
+    regions.
+
+    Configure it with a ``XlsxLayoutPolicy``, or with the policy's fields as keywords
+    (``XlsxLayoutAnalyzer(max_sheets=20)``), not both.
+    """
+
+    def __init__(self, policy: XlsxLayoutPolicy | None = None, **settings: Any) -> None:
+        if policy is not None and settings:
+            raise TypeError(
+                "pass a XlsxLayoutPolicy or its fields as keywords, not both"
+            )
+        self._policy = policy if policy is not None else XlsxLayoutPolicy(**settings)
 
     @property
     def policy(self) -> XlsxLayoutPolicy:
@@ -34,6 +55,12 @@ class XlsxLayoutAnalyzer:
     @property
     def name(self) -> str:
         return "layout_analysis_xlsx"
+
+    async def analyze_async(
+        self, source: Path | str | bytes | Artifact
+    ) -> LayoutAnalysisResult:
+        """``analyze``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.analyze, source)
 
     def analyze(self, source: Path | str | bytes | Artifact) -> LayoutAnalysisResult:
         source = resolve_source(source)
@@ -80,8 +107,8 @@ class XlsxLayoutAnalyzer:
                 "decode_failed", "Source is not a readable workbook package."
             )
         try:
-            from openpyxl import load_workbook
-            from openpyxl.utils.exceptions import InvalidFileException
+            import openpyxl  # noqa: F401
+            from ....shared.xlsx_book import UnreadableWorkbook, XlsxBook
         except ImportError as error:
             raise ImportError(
                 "Worksheet layout requires: pip install 'raggae[layout-xlsx]'"
@@ -89,25 +116,12 @@ class XlsxLayoutAnalyzer:
         try:
             with warnings.catch_warnings(record=True) as captured:
                 warnings.simplefilter("always", UserWarning)
-                workbook = load_workbook(
-                    BytesIO(data), data_only=False, keep_links=False
-                )
-        except (
-            BadZipFile,
-            InvalidFileException,
-            SyntaxError,
-            ValueError,
-            KeyError,
-            TypeError,
-            OSError,
-        ):
+                # The sheets' cells are gone through and not kept: they may be many.
+                result = self._locate(XlsxBook(source, data, "formulas"))
+        except UnreadableWorkbook:
             return self._failure(
                 "decode_failed", "Source could not be opened as a workbook."
             )
-        try:
-            result = self._locate(workbook)
-        finally:
-            workbook.close()
         if captured:
             result = result.model_copy(
                 update={
@@ -123,9 +137,8 @@ class XlsxLayoutAnalyzer:
             )
         return result
 
-    def _locate(self, workbook: Any) -> LayoutAnalysisResult:
-        from openpyxl.worksheet.worksheet import Worksheet
-
+    def _locate(self, book: "XlsxBook") -> LayoutAnalysisResult:
+        workbook = book.frame
         surfaces, regions, findings = [], [], []
         for number, name in enumerate(workbook.sheetnames, 1):
             if number > self._policy.max_sheets:
@@ -143,7 +156,7 @@ class XlsxLayoutAnalyzer:
                 location=XlsxSheetLocation(sheet_number=number, sheet_name=name),
             )
             surfaces.append(surface)
-            if not isinstance(sheet, Worksheet):
+            if not is_worksheet(sheet):
                 findings.append(
                     LayoutFinding(
                         code="layout.xlsx.unsupported_sheet",
@@ -152,7 +165,7 @@ class XlsxLayoutAnalyzer:
                     )
                 )
                 continue
-            self._map_sheet(sheet, surface, regions, findings)
+            self._map_sheet(sheet, book.rows(name), surface, regions, findings)
         if not surfaces:
             return self._failure("no_sheets", "Workbook contains no sheets.")
         return LayoutAnalysisResult(
@@ -165,11 +178,12 @@ class XlsxLayoutAnalyzer:
     def _map_sheet(
         self,
         sheet: Any,
+        rows: "Iterator[SheetRow]",
         surface: LayoutSurface,
         regions: list[LayoutRegion],
         findings: list[LayoutFinding],
     ) -> None:
-        from openpyxl.utils.cell import get_column_letter, range_boundaries
+        from openpyxl.utils.cell import get_column_letter
 
         start = len(regions)
 
@@ -202,7 +216,7 @@ class XlsxLayoutAnalyzer:
                 )
             )
 
-        def reference(box: tuple[int, int, int, int]) -> str:
+        def reference(box: Box) -> str:
             left, top, right, bottom = box
             first, last = (
                 f"{get_column_letter(left)}{top}",
@@ -210,59 +224,26 @@ class XlsxLayoutAnalyzer:
             )
             return first if first == last else f"{first}:{last}"
 
-        covered = []
-        for table in sheet.tables.values():
-            covered.append(range_boundaries(table.ref))
-            add(
-                "table", XlsxRangeLocation(sheet_name=sheet.title, cell_range=table.ref)
+        # Formatting-only and merged placeholder cells are not occupied content.
+        # Formulas are retained, never evaluated.
+        found = map_sheet(sheet, rows, self._policy.max_cells_per_sheet)
+        if found.cut:
+            issue(
+                "cell_limit",
+                "Remaining occupied cells were not analyzed: cell limit reached.",
             )
-        for merged in sorted(
-            sheet.merged_cells.ranges, key=lambda item: (item.min_row, item.min_col)
-        ):
-            if sheet.cell(merged.min_row, merged.min_col).value is None:
-                continue
-            box = merged.bounds
-            if any(
-                left <= box[0]
-                and top <= box[1]
-                and right >= box[2]
-                and bottom >= box[3]
-                for left, top, right, bottom in covered
-            ):
-                continue
-            covered.append(box)
+        around: list[tuple[RegionKind, Box]] = [
+            *(("caption", box) for table in found.tables for box in table.title),
+            *(("unknown", box) for box in found.texts),
+        ]
+        around.sort(key=lambda item: (item[1][1], item[1][0]))
+        for kind, box in [*(("table", table.box) for table in found.tables), *around]:
             add(
-                "unknown",
-                XlsxRangeLocation(sheet_name=sheet.title, cell_range=str(merged)),
-            )
-
-        # Sparse access avoids iterating the enormous rectangle between A1 and
-        # a single distant cell. Formatting-only and merged placeholder cells
-        # are not occupied content. Formulas are retained, never evaluated.
-        occupied = set()
-        count = 0
-        for (row, column), cell in sorted(sheet._cells.items()):
-            if cell.value is None:
-                continue
-            if count >= self._policy.max_cells_per_sheet:
-                issue(
-                    "cell_limit",
-                    "Remaining occupied cells were not analyzed: cell limit reached.",
-                )
-                break
-            count += 1
-            if not any(
-                left <= column <= right and top <= row <= bottom
-                for left, top, right, bottom in covered
-            ):
-                occupied.add((row, column))
-        for box in self._occupied_blocks(occupied):
-            add(
-                "unknown",
+                kind,
                 XlsxRangeLocation(sheet_name=sheet.title, cell_range=reference(box)),
             )
 
-        for kind, drawings in (("image", sheet._images), ("chart", sheet._charts)):
+        for drawn, drawings in (("image", sheet._images), ("chart", sheet._charts)):
             for index, drawing in enumerate(drawings):
                 marker = getattr(drawing.anchor, "_from", None)
                 anchor = (
@@ -272,12 +253,12 @@ class XlsxLayoutAnalyzer:
                 )
                 location = XlsxDrawingLocation(
                     sheet_name=sheet.title,
-                    drawing_kind="image" if kind == "image" else "chart",
+                    drawing_kind="image" if drawn == "image" else "chart",
                     drawing_index=index,
                     anchor_cell=anchor,
                 )
-                add("image" if kind == "image" else "unknown", location)
-                if kind == "chart":
+                add("image" if drawn == "image" else "unknown", location)
+                if drawn == "chart":
                     issue(
                         "chart_unanalyzed",
                         "A chart was located; its visual contents were not interpreted.",
@@ -296,36 +277,6 @@ class XlsxLayoutAnalyzer:
                 "pivot_unanalyzed",
                 "Pivot-table semantics and cached data were not interpreted.",
             )
-
-    @staticmethod
-    def _occupied_blocks(
-        cells: set[tuple[int, int]],
-    ) -> list[tuple[int, int, int, int]]:
-        """Group four-neighbour cells into (min_col, min_row, max_col, max_row)."""
-        remaining = set(cells)
-        boxes = []
-        for first in sorted(cells):
-            if first not in remaining:
-                continue
-            remaining.remove(first)
-            pending = [first]
-            top = bottom = first[0]
-            left = right = first[1]
-            while pending:
-                row, column = pending.pop()
-                top, bottom = min(top, row), max(bottom, row)
-                left, right = min(left, column), max(right, column)
-                for neighbour in (
-                    (row - 1, column),
-                    (row + 1, column),
-                    (row, column - 1),
-                    (row, column + 1),
-                ):
-                    if neighbour in remaining:
-                        remaining.remove(neighbour)
-                        pending.append(neighbour)
-            boxes.append((left, top, right, bottom))
-        return boxes
 
     @staticmethod
     def _failure(code: str, message: str) -> LayoutAnalysisResult:

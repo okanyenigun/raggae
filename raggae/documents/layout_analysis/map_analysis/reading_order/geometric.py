@@ -1,19 +1,34 @@
 """Whitespace-cut ordering under an explicit column-reading convention."""
 
+import asyncio
+from collections import Counter
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 from .policy import ReadingOrderPolicy
 from .models import ReadingOrderEdge, ReadingOrderResult
-from ...models import BoundingBox, LayoutAnalysisResult, LayoutFinding
+from ...models import (
+    BoundingBox,
+    LayoutAnalysisResult,
+    LayoutFinding,
+    LayoutRegion,
+    PptxShapeLocation,
+)
 
 type Axis = Literal["x", "y"]
 type Basis = Literal["vertical_gap", "horizontal_gap", "page_order"]
+
+# A partition leaf split into a chain ordered by native_order, and loose members
+# whose order stays unresolved. A singleton leaf is a chain of one.
+type _Part = tuple[tuple[str, ...], tuple[str, ...]]
 
 
 @dataclass(frozen=True, slots=True)
 class _Box:
     id: str
     bbox: BoundingBox
+    # Where a slide's shape is: its group's place, the place in that group, and so on.
+    path: tuple[int, ...] = ()
+    kind: str = "unknown"
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,11 +43,29 @@ class GeometricReadingOrderResolver:
 
     Prefer clear vertical gutters. When a spanning region blocks a gutter, peel
     off its horizontal band, then search again. Remaining inseparable groups stay
-    unordered. Every returned edge is a geometric suggestion, not a truth claim.
+    unordered, unless the policy's native_order_tiebreak orders them: members
+    with distinct native_order values are chained in that order (basis
+    native_order), and the rest stay unresolved. A picture and a text inside it, such as
+    a chart and its words, are read in that order when their native_order does not tell
+    (basis position). Every returned edge is a
+    suggestion, not a truth claim.
+
+    The shapes that a slide's author grouped are read together: a group is placed as
+    one region, and its shapes are then ordered among themselves. A group that no
+    gap separates from the shapes around it is not kept together.
+
+    Configure it with a ``ReadingOrderPolicy``, or with the policy's fields as keywords
+    (``GeometricReadingOrderResolver(minimum_gap_ratio=0.01)``), not both.
     """
 
-    def __init__(self, policy: ReadingOrderPolicy | None = None) -> None:
-        self._policy = policy if policy is not None else ReadingOrderPolicy()
+    def __init__(
+        self, policy: ReadingOrderPolicy | None = None, **settings: Any
+    ) -> None:
+        if policy is not None and settings:
+            raise TypeError(
+                "pass a ReadingOrderPolicy or its fields as keywords, not both"
+            )
+        self._policy = policy if policy is not None else ReadingOrderPolicy(**settings)
 
     @property
     def policy(self) -> ReadingOrderPolicy:
@@ -42,16 +75,16 @@ class GeometricReadingOrderResolver:
     def name(self) -> str:
         return "layout_analysis_geometric_reading_order"
 
-    def resolve_order(
-        self,
-        layout: LayoutAnalysisResult,
-        *,
-        direction: Literal["ltr", "rtl"] = "ltr",
+    async def resolve_order_async(
+        self, layout: LayoutAnalysisResult
     ) -> ReadingOrderResult:
+        """``resolve_order``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.resolve_order, layout)
+
+    def resolve_order(self, layout: LayoutAnalysisResult) -> ReadingOrderResult:
         if not isinstance(layout, LayoutAnalysisResult):
             raise TypeError("layout must be a LayoutAnalysisResult")
-        if direction not in ("ltr", "rtl"):
-            raise ValueError("direction must be 'ltr' or 'rtl'")
+        direction = self._policy.direction
         if layout.outcome in ("failed", "not_applicable"):
             return ReadingOrderResult(outcome=layout.outcome, findings=layout.findings)
 
@@ -77,8 +110,11 @@ class GeometricReadingOrderResolver:
             if region.bbox is None:
                 unlocated.append(region.id)
             else:
-                by_surface[region.surface_id].append(_Box(region.id, region.bbox))
-        groups: list[tuple[str, ...]] = []
+                by_surface[region.surface_id].append(
+                    _Box(region.id, region.bbox, self._path(region), region.kind)
+                )
+        native = {region.id: region.native_order for region in layout.regions}
+        parts: list[_Part] = []
         boundaries: list[Basis] = []
         findings = list(layout.findings)
         if unlocated:
@@ -93,14 +129,14 @@ class GeometricReadingOrderResolver:
             if not regions:
                 continue
             assert surface.width is not None and surface.height is not None
-            partition = self._partition(
+            surface_parts, inner_boundaries = self._arrange(
                 regions,
                 surface.width * self._policy.minimum_gap_ratio,
                 surface.height * self._policy.minimum_gap_ratio,
                 direction,
-                depth=0,
+                native,
             )
-            if any(len(group) > 1 for group in partition.groups):
+            if any(loose for _, loose in surface_parts):
                 findings.append(
                     LayoutFinding(
                         code="layout.order.unresolved",
@@ -108,26 +144,37 @@ class GeometricReadingOrderResolver:
                         message="Some regions could not be separated by the geometric rules; their internal order is unresolved.",
                     )
                 )
-            if groups:
+            if parts:
                 boundaries.append("page_order")
-            groups.extend(partition.groups)
-            boundaries.extend(partition.boundaries)
+            parts.extend(surface_parts)
+            boundaries.extend(inner_boundaries)
 
         edges: list[ReadingOrderEdge] = []
-        for before, after, basis in zip(groups, groups[1:], boundaries):
-            # Avoid quadratic all-to-all links between two unresolved clusters.
-            # Their members already remain explicitly unresolved.
-            if len(before) > 1 and len(after) > 1:
-                continue
-            edges.extend(
-                ReadingOrderEdge(
-                    before_region_id=first, after_region_id=second, basis=basis
+        for index, (chain, loose) in enumerate(parts):
+            if index:
+                edges.extend(
+                    ReadingOrderEdge(
+                        before_region_id=first, after_region_id=second, basis=basis
+                    )
+                    for first, second, basis in self._links(
+                        parts[index - 1], (chain, loose), boundaries[index - 1]
+                    )
                 )
-                for first in before
-                for second in after
-            )
+            if len(chain) > 1:
+                edges.extend(
+                    ReadingOrderEdge(
+                        before_region_id=first,
+                        after_region_id=second,
+                        basis=(
+                            "position"
+                            if native[first] is None or native[second] is None
+                            else "native_order"
+                        ),
+                    )
+                    for first, second in zip(chain, chain[1:])
+                )
         unresolved = tuple(
-            identifier for group in groups if len(group) > 1 for identifier in group
+            identifier for _, loose in parts for identifier in loose
         ) + tuple(unlocated)
         return ReadingOrderResult(
             outcome="partial" if findings or layout.outcome == "partial" else "success",
@@ -135,6 +182,135 @@ class GeometricReadingOrderResolver:
             unresolved_region_ids=unresolved,
             findings=tuple(findings),
         )
+
+    @staticmethod
+    def _path(region: LayoutRegion) -> tuple[int, ...]:
+        location = region.location
+        return location.shape_path if isinstance(location, PptxShapeLocation) else ()
+
+    def _arrange(
+        self,
+        regions: tuple[_Box, ...],
+        x_gap: float,
+        y_gap: float,
+        direction: Literal["ltr", "rtl"],
+        native: dict[str, int | None],
+        *,
+        level: int = 0,
+    ) -> tuple[list[_Part], list[Basis]]:
+        """The regions' parts in order, and what separates each part from the next.
+
+        ``level`` is how many groups the regions are in together.
+        """
+        together: dict[tuple[int, ...] | str, list[_Box]] = {}
+        for region in regions:
+            grouped = len(region.path) > level + 1
+            key = region.path[: level + 1] if grouped else region.id
+            together.setdefault(key, []).append(region)
+        members = {boxes[0].id: tuple(boxes) for boxes in together.values()}
+        partition = self._partition(
+            tuple(self._around(boxes) for boxes in members.values()),
+            x_gap,
+            y_gap,
+            direction,
+            depth=0,
+        )
+        parts: list[_Part] = []
+        boundaries: list[Basis] = []
+        for index, leaf in enumerate(partition.groups):
+            if index:
+                boundaries.append(partition.boundaries[index - 1])
+            inside = tuple(box for identifier in leaf for box in members[identifier])
+            if len(leaf) == 1 and len(inside) > 1:
+                inner_parts, inner_boundaries = self._arrange(
+                    inside, x_gap, y_gap, direction, native, level=level + 1
+                )
+                parts.extend(inner_parts)
+                boundaries.extend(inner_boundaries)
+            elif len(inside) > len(leaf):
+                # A group that overlaps other shapes: each shape is placed by itself.
+                single = self._partition(inside, x_gap, y_gap, direction, depth=0)
+                parts.extend(
+                    self._split(group, native, inside) for group in single.groups
+                )
+                boundaries.extend(single.boundaries)
+            else:
+                parts.append(self._split(leaf, native, inside))
+        return parts, boundaries
+
+    @staticmethod
+    def _around(boxes: tuple[_Box, ...]) -> _Box:
+        """One box around all of these, under the first one's ID."""
+        if len(boxes) == 1:
+            return boxes[0]
+        lefts, tops, rights, bottoms = zip(*(box.bbox for box in boxes))
+        return _Box(boxes[0].id, (min(lefts), min(tops), max(rights), max(bottoms)))
+
+    def _split(
+        self,
+        group: tuple[str, ...],
+        native: dict[str, int | None],
+        regions: tuple[_Box, ...],
+    ) -> _Part:
+        """Chain a leaf's members by native_order where at least two differ.
+
+        Without it, a picture comes before the text inside it.
+        """
+        if len(group) == 1:
+            return group, ()
+        boxes = [region for region in regions if region.id in group]
+        inside = {
+            picture.id: [
+                text.id
+                for text in boxes
+                if text.kind == "text"
+                and self._around((picture, text)).bbox == picture.bbox
+            ]
+            for picture in boxes
+            if picture.kind == "image" and native[picture.id] is None
+        }
+        if len(group) == 2:
+            for picture, texts in inside.items():
+                if texts:
+                    return (picture, *texts), ()
+        if not self._policy.native_order_tiebreak:
+            return (), group
+        counts = Counter(native[member] for member in group)
+        positioned = sorted(
+            (order, member)
+            for member in group
+            if (order := native[member]) is not None and counts[order] == 1
+        )
+        if len(positioned) < 2:
+            return (), group
+        chain = [member for _, member in positioned]
+        for picture, texts in inside.items():
+            places = [chain.index(text) for text in texts if text in chain]
+            if places:
+                chain.insert(min(places), picture)
+        return tuple(chain), tuple(member for member in group if member not in chain)
+
+    @staticmethod
+    def _links(
+        before: _Part, after: _Part, basis: Basis
+    ) -> list[tuple[str, str, Basis]]:
+        """Link one leaf to the next: chain ends always, loose members as before.
+
+        A chain ends at its last member and starts at its first. Loose members
+        link to the neighbouring chain end, and to the neighbouring loose
+        members unless both sides have several: no quadratic all-to-all links
+        between two unresolved clusters, whose members stay unresolved.
+        """
+        (before_chain, before_loose), (after_chain, after_loose) = before, after
+        tails, heads = before_chain[-1:], after_chain[:1]
+        pairs = [(first, second) for first in tails for second in heads]
+        pairs += [(first, second) for first in tails for second in after_loose]
+        pairs += [(first, second) for first in before_loose for second in heads]
+        if len(before_loose) == 1 or len(after_loose) == 1:
+            pairs += [
+                (first, second) for first in before_loose for second in after_loose
+            ]
+        return [(first, second, basis) for first, second in pairs]
 
     def _partition(
         self,

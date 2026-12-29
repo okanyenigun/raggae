@@ -1,17 +1,16 @@
 """Represent each CSV row as JSON content, keeping every field a string."""
 
+import asyncio
 import json
 from collections.abc import Sequence
 from pathlib import Path
-from .utils import (
+from ..utils.sources import reads_whole_documents
+from .utils import empty_finding, mismatch_finding, parse_finding, stopped
+from ...shared.csv_text import (
     CsvParseError,
-    empty_finding,
-    mismatch_finding,
-    parse_finding,
     parsed_rows,
     require_delimiter,
     require_header,
-    stopped,
     unique_names,
 )
 from ..utils.sources import failure, prepare_source, read_source_text, require_encoding
@@ -23,7 +22,7 @@ from ..models import (
     TextReadResult,
 )
 from ...layout_analysis.models import LayoutAnalysisResult
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact
 from ...normalization.models import TextEncoding
 
 
@@ -56,6 +55,19 @@ class CsvJsonTextReader:
     def name(self) -> str:
         return "text_reader_csv_json"
 
+    async def read_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TextReadResult:
+        """``read``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.read, source, layout=layout, region_ids=region_ids
+        )
+
+    @reads_whole_documents
     def read(
         self,
         source: Path | str | bytes | Artifact,

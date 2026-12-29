@@ -1,5 +1,6 @@
 """Transcription through a vision model served by a local Ollama server."""
 
+import asyncio
 import base64
 import ipaddress
 import json
@@ -82,6 +83,10 @@ class OllamaOcrService:
     @property
     def prompt(self) -> str:
         return self._prompt
+
+    async def recognize_async(self, image: Image.Image) -> str:
+        """``recognize``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.recognize, image)
 
     def recognize(self, image: Image.Image) -> str:
         with BytesIO() as buffer:

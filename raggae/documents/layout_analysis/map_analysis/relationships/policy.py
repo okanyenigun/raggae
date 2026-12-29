@@ -47,7 +47,7 @@ class RegionRelationshipPolicy(BaseModel):
     max_comparisons: int = Field(
         default=100000,
         gt=0,
-        description="Maximum region-pair comparisons across the map.",
+        description="Maximum region-pair comparisons across the map. Linking a caption to its neighbour in a Word, HTML or Markdown document takes none.",
     )
 
     max_relationships: int = Field(

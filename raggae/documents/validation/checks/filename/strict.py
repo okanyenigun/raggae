@@ -1,6 +1,7 @@
 import re
 import unicodedata
 from pathlib import PurePosixPath
+from typing import Any
 from .policy import FilenamePolicy, FilenameFinding
 from ...schemas.result import CheckOutcome, Finding, FactValue
 
@@ -12,10 +13,15 @@ class StrictFilenameValidator:
     Collects every problem rather than stopping at the first: a caller fixing a
     name would rather see all the reasons at once. The exception is an empty
     name, where nothing after it is meaningful.
+
+    Configure it with a ``FilenamePolicy``, or with the policy's fields as keywords
+    (``StrictFilenameValidator(require_extension=False)``), not both.
     """
 
-    def __init__(self, policy: FilenamePolicy | None = None) -> None:
-        self._policy = policy or FilenamePolicy()
+    def __init__(self, policy: FilenamePolicy | None = None, **settings: Any) -> None:
+        if policy is not None and settings:
+            raise TypeError("pass a FilenamePolicy or its fields as keywords, not both")
+        self._policy = policy if policy is not None else FilenamePolicy(**settings)
         self._encoded_separator = re.compile(
             r"%(?:00|0a|0d|2f|5c)", flags=re.IGNORECASE
         )
@@ -23,6 +29,10 @@ class StrictFilenameValidator:
         self._drive_prefix = re.compile(r"^[a-zA-Z]:")
 
     # --- public interface ------------------------------------------------------
+
+    async def check_async(self, filename: str) -> CheckOutcome:
+        """``check``, awaited directly: it touches no file, so it needs no worker thread."""
+        return self.check(filename)
 
     def check(self, filename: str) -> CheckOutcome:
         self._require_string(filename)

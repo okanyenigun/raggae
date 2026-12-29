@@ -5,10 +5,10 @@ from pathlib import Path
 
 import pytest
 
+from raggae.documents.shared.artifacts import require_path
 from raggae.documents.normalization.utils import (
     ooxml_relationship_part,
     require_executable,
-    require_path,
     require_timeout_seconds,
     resolve_ooxml_target,
     write_all_bytes,

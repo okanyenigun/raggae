@@ -11,7 +11,7 @@ from openpyxl import Workbook
 from openpyxl.chart import BarChart, Reference
 
 from raggae.documents.layout_analysis.region_discovery.xlsx import XlsxLayoutAnalyzer
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.text_reader import (
     CsvTextReader,
     PandasCsvTextReader,
@@ -362,7 +362,7 @@ def test_layout_regions_are_rejected_before_source_io(tmp_path, monkeypatch):
         type(tmp_path), "open", lambda *a, **k: pytest.fail("must not open")
     )
     for reader in (PandasExcelTextReader(), PandasCsvTextReader()):
-        result = reader.read(tmp_path / "missing", layout=layout)
+        result = reader.read(tmp_path / "missing", layout=layout, region_ids=[region.id for region in layout.regions])
         assert result.outcome == "failed" and not result.blocks
         assert {f.code for f in result.findings} == {"selection_unsupported"}
         assert [f.region_id for f in result.findings] == [r.id for r in layout.regions]
@@ -374,7 +374,7 @@ def test_layout_regions_are_rejected_before_source_io(tmp_path, monkeypatch):
     assert (
         "XlsxTextReader"
         in PandasExcelTextReader()
-        .read(tmp_path / "missing", layout=layout)
+        .read(tmp_path / "missing", layout=layout, region_ids=[region.id for region in layout.regions])
         .findings[0]
         .message
     )

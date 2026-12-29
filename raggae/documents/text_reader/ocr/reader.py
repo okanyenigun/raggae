@@ -1,25 +1,30 @@
 """Recognize text in PDF pages, image frames, or their layout regions."""
 
+import asyncio
 import warnings
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
 from io import BytesIO
 from math import isclose, isfinite
 from pathlib import Path
 from stat import S_ISREG
+from typing import Any
 from PIL import Image
-from .base import OcrService
-from .pages import ImageFrames, Pages, PdfPages
+from .services import OcrService
+from ...shared.pdfium import PDFIUM
+from ...shared.pages import ImageFrames, Pages, PdfPages
 from ..models import FindingCode, TextBlock, TextReadFinding, TextReadResult
-from ..utils.sources import as_artifact, failure, nothing_selected, select_regions
+from ..utils.sources import as_artifact, failure, nothing_selected, select_text_regions
 from ...layout_analysis.models import (
     LayoutAnalysisResult,
     LayoutRegion,
     LayoutSurface,
 )
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact, password_message
 
 
 type PixelBox = tuple[int, int, int, int]
+# The reading: yields each page or region image, is sent its recognized text, returns the result.
+type _Steps[T] = Generator[Image.Image, str, T]
 
 
 class OcrTextReader:
@@ -40,7 +45,9 @@ class OcrTextReader:
 
     def __init__(self, *, service: OcrService, dpi: float = 300) -> None:
         if not isinstance(service, OcrService):
-            raise TypeError("service must provide recognize(image) -> str")
+            raise TypeError(
+                "service must provide recognize(image) and recognize_async(image) -> str"
+            )
         if (
             isinstance(dpi, bool)
             or not isinstance(dpi, (int, float))
@@ -55,6 +62,32 @@ class OcrTextReader:
     def name(self) -> str:
         return "text_reader_ocr"
 
+    async def read_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> TextReadResult:
+        """``read``, awaiting the service's ``recognize_async``; reading and rendering run in a worker thread."""
+        steps = self._steps(source, layout, region_ids)
+        try:
+            done, value = await asyncio.to_thread(self._resume, steps, None, None)
+            while not done:
+                try:
+                    text = await self._service.recognize_async(value)
+                except Exception as error:  # noqa: BLE001
+                    done, value = await asyncio.to_thread(
+                        self._resume, steps, None, error
+                    )
+                else:
+                    done, value = await asyncio.to_thread(
+                        self._resume, steps, text, None
+                    )
+            return value
+        finally:
+            steps.close()
+
     def read(
         self,
         source: Path | str | bytes | Artifact,
@@ -62,8 +95,48 @@ class OcrTextReader:
         layout: LayoutAnalysisResult | None = None,
         region_ids: Sequence[str] | None = None,
     ) -> TextReadResult:
+        steps = self._steps(source, layout, region_ids)
+        try:
+            image = next(steps)
+            while True:
+                try:
+                    text = self._service.recognize(image)
+                # The service is injected; its failure goes back to the page or region.
+                except Exception as error:  # noqa: BLE001
+                    image = steps.throw(error)
+                else:
+                    image = steps.send(text)
+        except StopIteration as done:
+            return done.value
+        finally:
+            steps.close()
+
+    @staticmethod
+    def _resume(
+        steps: _Steps[TextReadResult], text: str | None, error: Exception | None
+    ) -> tuple[bool, Any]:
+        """Send the text (or throw the service's error) and run to the next image or the end.
+
+        Returns (done, image or result): a finished generator's StopIteration
+        cannot cross a thread's future, so the end comes back as a value.
+        """
+        try:
+            if error is not None:
+                return False, steps.throw(error)
+            # A generator's first send must be None, before it has yielded anything.
+            return False, steps.send(text)  # type: ignore[arg-type]
+        except StopIteration as finished:
+            return True, finished.value
+
+    def _steps(
+        self,
+        source: Path | str | bytes | Artifact,
+        layout: LayoutAnalysisResult | None,
+        region_ids: Sequence[str] | None,
+    ) -> _Steps[TextReadResult]:
+        """The reading, written once for both methods: yields each image, is sent its text."""
         artifact = as_artifact(source)
-        selected = select_regions(layout, region_ids)
+        selected = select_text_regions(layout, region_ids)
         if selected == ():
             return nothing_selected(self.name)
         try:
@@ -85,7 +158,7 @@ class OcrTextReader:
             pages = self._image_frames(data)
         if isinstance(pages, TextReadResult):
             return pages
-        return self._recognize(pages, selected, surfaces)
+        return (yield from self._recognize(pages, selected, surfaces))
 
     # Sources ---------------------------------------------------------------
 
@@ -97,38 +170,48 @@ class OcrTextReader:
             raise ImportError(
                 "OCR of PDF pages requires: pip install 'raggae[image-pdf]'"
             ) from error
-        try:
-            document = pdfium.PdfDocument(data, password=password)
-        except pdfium.PdfiumError as error:
-            if getattr(error, "err_code", None) == 4:  # FPDF_ERR_PASSWORD
-                code = (
-                    FindingCode.INVALID_PASSWORD
-                    if password
-                    else FindingCode.PASSWORD_REQUIRED
-                )
+        with PDFIUM:
+            try:
+                document = pdfium.PdfDocument(data, password=password)
+            except pdfium.PdfiumError as error:
+                if getattr(error, "err_code", None) == 4:  # FPDF_ERR_PASSWORD
+                    code = (
+                        FindingCode.INVALID_PASSWORD
+                        if password
+                        else FindingCode.PASSWORD_REQUIRED
+                    )
+                    return self._failure(code, password_message(password))
                 return self._failure(
-                    code, "PDF could not be opened with the supplied password."
+                    FindingCode.DECODE_FAILED, "PDF could not be opened."
                 )
-            return self._failure(FindingCode.DECODE_FAILED, "PDF could not be opened.")
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", UserWarning)
-                with pikepdf.Pdf.open(
-                    BytesIO(data), password=password or ""
-                ) as metadata:
-                    units = [
-                        float(page.obj.get("/UserUnit", 1)) for page in metadata.pages
-                    ]
-        except (pikepdf.PdfError, ValueError, TypeError):
-            document.close()
-            return self._failure(FindingCode.DECODE_FAILED, "PDF could not be opened.")
-        if len(units) != len(document) or not all(isfinite(u) and u > 0 for u in units):
-            document.close()
-            return self._failure(FindingCode.DECODE_FAILED, "PDF could not be opened.")
-        if not len(document):
-            document.close()
-            return self._failure(FindingCode.NO_PAGES, "PDF contains no usable pages.")
-        return PdfPages(document, units, self._dpi)
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    with pikepdf.Pdf.open(
+                        BytesIO(data), password=password or ""
+                    ) as metadata:
+                        units = [
+                            float(page.obj.get("/UserUnit", 1))
+                            for page in metadata.pages
+                        ]
+            except (pikepdf.PdfError, ValueError, TypeError):
+                document.close()
+                return self._failure(
+                    FindingCode.DECODE_FAILED, "PDF could not be opened."
+                )
+            if len(units) != len(document) or not all(
+                isfinite(u) and u > 0 for u in units
+            ):
+                document.close()
+                return self._failure(
+                    FindingCode.DECODE_FAILED, "PDF could not be opened."
+                )
+            if not len(document):
+                document.close()
+                return self._failure(
+                    FindingCode.NO_PAGES, "PDF contains no usable pages."
+                )
+            return PdfPages(document, units, self._dpi)
 
     def _image_frames(self, data: bytes) -> Pages | TextReadResult:
         try:
@@ -159,7 +242,7 @@ class OcrTextReader:
         pages: Pages,
         selected: tuple[LayoutRegion, ...] | None,
         surfaces: dict[str, LayoutSurface],
-    ) -> TextReadResult:
+    ) -> _Steps[TextReadResult]:
         blocks: list[TextBlock] = []
         findings: list[TextReadFinding] = []
         completed = 0
@@ -216,7 +299,7 @@ class OcrTextReader:
                     for identifier, box in scopes:
                         crop = image if box is None else image.crop(box)
                         try:
-                            text = self._service.recognize(crop).strip()
+                            text = (yield crop).strip()
                         # The service is injected; any failure is reported per scope.
                         except Exception:  # noqa: BLE001
                             findings.append(

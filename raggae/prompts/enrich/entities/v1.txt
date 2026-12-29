@@ -1,0 +1,1 @@
+The named things the chunk mentions (people, organizations, places, products and dates), each as written in the chunk, with its kind. Leave out general words that do not name one specific thing.

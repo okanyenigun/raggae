@@ -1,5 +1,6 @@
 """Pictures from PNG, JPEG, and TIFF files with Pillow: frames, or crops of regions."""
 
+import asyncio
 from collections.abc import Sequence
 from io import BytesIO
 from math import isclose
@@ -28,7 +29,8 @@ from ...layout_analysis.models import (
     LayoutRegion,
     LayoutSurface,
 )
-from ...normalization.artifacts import Artifact
+from ...shared.artifacts import Artifact
+from ...shared.image_pages import seek_page
 from ...shared.sources import as_artifact
 
 # Pillow format names this worker accepts; MPO is a JPEG with a multi-picture marker.
@@ -66,6 +68,18 @@ class PillowImageExtractor:
     @property
     def name(self) -> str:
         return "image_extractor_pillow"
+
+    async def extract_async(
+        self,
+        source: Path | str | bytes | Artifact,
+        *,
+        layout: LayoutAnalysisResult | None = None,
+        region_ids: Sequence[str] | None = None,
+    ) -> ImageExtractResult:
+        """``extract``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.extract, source, layout=layout, region_ids=region_ids
+        )
 
     def extract(
         self,
@@ -116,7 +130,7 @@ class PillowImageExtractor:
         findings: list[ImageExtractFinding] = []
         for index in range(frames):
             try:
-                image.seek(index)
+                seek_page(image, index)
                 if too_many_pixels(*image.size):
                     findings.append(PillowImageExtractor._too_large(index))
                     continue
@@ -178,7 +192,7 @@ class PillowImageExtractor:
         for index in sorted(pending):
             regions = pending[index]
             try:
-                image.seek(index)
+                seek_page(image, index)
                 if too_many_pixels(*image.size):
                     findings.extend(
                         PillowImageExtractor._too_large(index, r.id) for r in regions

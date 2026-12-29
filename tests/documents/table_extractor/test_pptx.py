@@ -12,7 +12,7 @@ from pptx.util import Inches
 from raggae.documents.layout_analysis import LayoutAnalysisResult, LayoutRegion
 from raggae.documents.layout_analysis.models import PptxShapeLocation
 from raggae.documents.layout_analysis.region_discovery.pptx import PptxLayoutAnalyzer
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.table_extractor import (
     HtmlTableExtractor,
     PptxTableExtractor,
@@ -76,11 +76,12 @@ def prices():
 
 
 # python-pptx turns PowerPoint's first-row flag on, so row 0 holds header cells.
+# The years are names too: they stand under "Price", merged over both columns.
 PRICES = [
     (0, 0, 2, 1, "Part", True),
     (0, 1, 1, 2, "Price", True),
-    (1, 1, 1, 1, "2025", False),
-    (1, 2, 1, 1, "2026", False),
+    (1, 1, 1, 1, "2025", True),
+    (1, 2, 1, 1, "2026", True),
     (2, 0, 1, 1, "Motor", False),
     (2, 1, 1, 1, "110", False),
     (2, 2, 1, 1, "120", False),
@@ -332,12 +333,16 @@ def test_a_group_region_gives_its_tables_and_the_innermost_region_owns_them():
     assert codes(both) == [("empty", "group"), ("empty", "text")]
 
 
-def test_charts_unresolved_and_overlapping_regions():
-    data = grouped_deck()
-    (text, chart, group), table = shape_ids(data)
+def test_smartart_unresolved_and_overlapping_regions():
+    presentation = Presentation(BytesIO(grouped_deck()))
+    frame = presentation.slides[0].shapes[1]._element
+    # The chart made into a diagram, which python-pptx cannot add.
+    frame.graphic.graphicData.set("uri", "http://schemas.openxmlformats.org/drawingml/2006/diagram")
+    data = save(presentation)
+    (text, diagram, group), table = shape_ids(data)
     layout = shape_layout(
         data,
-        ("chart", "unknown", chart, (1,)),
+        ("diagram", "unknown", diagram, (1,)),
         ("wrong-id", "table", 999, (2, 0)),
         ("far", "table", table, (7,)),
         ("twin-a", "table", table, (2, 0)),
@@ -346,7 +351,7 @@ def test_charts_unresolved_and_overlapping_regions():
     result = extract(data, layout=layout, region_ids=[r.id for r in layout.regions])
     assert result.outcome == "failed" and not result.tables
     assert codes(result) == [
-        ("selection_unsupported", "chart"),
+        ("selection_unsupported", "diagram"),
         ("region_unresolved", "wrong-id"),
         ("region_unresolved", "far"),
         ("selection_overlap", "twin-a"),

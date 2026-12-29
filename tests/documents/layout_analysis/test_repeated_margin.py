@@ -13,11 +13,10 @@ pytest.importorskip("pdfplumber")
 
 from raggae.documents.layout_analysis import (
     DocxBodyLocation, LayoutAnalysisResult, LayoutFinding,
-    LayoutRegion, LayoutSurface, NativePdfLayoutAnalyzer, PdfRepeatedMarginDetector,
+    LayoutSurface, NativePdfLayoutAnalyzer, PdfRepeatedMarginDetector,
     RepeatedMarginDetector, RepeatedMarginGroup, RepeatedMarginResult,
 )
-from raggae.documents.layout_analysis.map_analysis.repeated_margin.matching import signature
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 
 
 def line(text, x=30, y=380, size=10):
@@ -106,7 +105,7 @@ def test_normalized_cropped_rotated_nonzero_origin_geometry(make_pdf, rotation, 
     ("  INTERNAL\nUSE  ", 2, "internal use", "repeated_text"),
 ])
 def test_signatures_do_not_blank_arbitrary_numbers(text, number, expected, basis):
-    assert signature(text, number) == (expected, basis)
+    assert PdfRepeatedMarginDetector._signature(text, number) == (expected, basis)
 
 
 def test_same_page_duplicate_candidates_are_ambiguous_not_extra_support(make_pdf):

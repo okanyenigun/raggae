@@ -1,10 +1,12 @@
 """Convert one image to one PDF page without selecting a worker chain."""
 
+import asyncio
+from pathlib import Path
 import math
 from io import BytesIO
 from numbers import Real
 from PIL import Image
-from typing import BinaryIO, Literal, cast, Unpack, overload
+from typing import BinaryIO, Literal, cast
 from .models import (
     ImageToPdfFinding,
     ImageToPdfIssue,
@@ -12,8 +14,7 @@ from .models import (
     ImageToPdfReport,
 )
 from ..io import SharedInputOutputHandler
-from ..models import NormalizationRequest, NormalizationResult
-from ..request import NormalizationArguments, resolve_request
+from ..models import NormalizationResult, NormalizationSource
 
 
 class PillowImageToPdfConverter:
@@ -26,28 +27,27 @@ class PillowImageToPdfConverter:
     def name(self) -> str:
         return "normalization_pillow_image_to_pdf"
 
-    @overload
-    def normalize(
-        self, request: NormalizationRequest
-    ) -> NormalizationResult[ImageToPdfReport]: ...
-
-    @overload
-    def normalize(
-        self, **kwargs: Unpack[NormalizationArguments]
-    ) -> NormalizationResult[ImageToPdfReport]: ...
+    async def normalize_async(
+        self,
+        source: NormalizationSource,
+        *,
+        output_path: Path | str | None = None,
+    ) -> NormalizationResult[ImageToPdfReport]:
+        """``normalize``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(self.normalize, source, output_path=output_path)
 
     def normalize(
         self,
-        request: NormalizationRequest | None = None,
-        **kwargs: object,
+        source: NormalizationSource,
+        *,
+        output_path: Path | str | None = None,
     ) -> NormalizationResult[ImageToPdfReport]:
-        request = resolve_request(request, kwargs)
-        report, artifact = self._io_handler.execute(
-            source=request.source,
-            output_path=request.output_path,
+        """Normalize ``source`` (a path or bytes) in memory, or into ``output_path`` when given."""
+        return self._io_handler.execute(
+            source=source,
+            output_path=output_path,
             transform=self._transform,
         )
-        return NormalizationResult(report=report, artifact=artifact)
 
     def _transform(self, source: BinaryIO, output: BinaryIO) -> ImageToPdfReport:
         try:

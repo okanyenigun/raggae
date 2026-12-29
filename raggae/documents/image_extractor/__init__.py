@@ -1,6 +1,7 @@
 """Independent document image extractors and their common output contract."""
 
 from .base import ImageExtractor
+from .coordinators import DocumentImageExtractor, DocumentImages
 from .models import (
     ExtractedImage,
     ImageExtractFinding,
@@ -25,6 +26,8 @@ from .pptx import PptxImageExtractor
 from .xlsx import XlsxImageExtractor
 
 __all__ = [
+    "DocumentImageExtractor",
+    "DocumentImages",
     "DocxImageExtractor",
     "ExtractedImage",
     "HtmlImageExtractor",

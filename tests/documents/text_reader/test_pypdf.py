@@ -12,7 +12,7 @@ from raggae.documents.layout_analysis import (
     LayoutSurface,
     PdfPageLocation,
 )
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.text_reader import (
     PdfplumberTextReader,
     PypdfTextReader,
@@ -271,7 +271,7 @@ def test_missing_and_nonregular_files_are_not_opened(tmp_path, monkeypatch):
 # Layout regions ------------------------------------------------------------
 
 
-@pytest.mark.parametrize("selection", [None, ["page-1-r1"]])
+@pytest.mark.parametrize("selection", [["page-1-r1"]])
 def test_layout_regions_are_rejected_before_source_io(
     tmp_path, monkeypatch, layout, selection
 ):

@@ -2,7 +2,7 @@
 
 import re
 from pathlib import Path
-from ..normalization.artifacts import Artifact
+from ..shared.artifacts import Artifact
 
 
 def resolve_source(source: Path | str | bytes | Artifact) -> Artifact:

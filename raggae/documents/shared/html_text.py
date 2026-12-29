@@ -4,8 +4,9 @@ and the HTML table extractor.
 Whitespace collapses as a browser collapses it outside ``<pre>``; ``<br>`` and
 block elements break lines; image alt text is read. Scripts, styles,
 templates, ``noscript``, and ``<head>`` are never read. Elements with the
-``hidden`` attribute and embedded, interactive, or vector elements are not
-read either, and ``notes`` collects the text-reader finding codes that say so.
+``hidden`` attribute, embedded, interactive, or vector elements, and menus and the
+page's own header and footer (``is_page_frame``) are not read either, and ``notes``
+collects the text-reader finding codes that say so.
 Nothing is fetched or executed, and CSS is not applied.
 
 Functions take BeautifulSoup ``html.parser`` nodes. ``excluded`` holds the
@@ -40,6 +41,22 @@ UNSUPPORTED = frozenset(
 )
 # Never text: executable, styling, inert, or document-metadata elements.
 SKIPPED = frozenset({"script", "style", "template", "noscript", "head", "title"})
+# A header or footer inside one of these belongs to it, not to the page.
+_OWN_FRAME = frozenset(
+    {
+        "article",
+        "aside",
+        "blockquote",
+        "details",
+        "dialog",
+        "fieldset",
+        "figure",
+        "main",
+        "section",
+        "td",
+        "th",
+    }
+)
 BLOCK_LEVEL = (
     HEADINGS
     | TEXT_BLOCKS
@@ -168,6 +185,9 @@ def render(
             continue
         if child.has_attr("hidden"):
             notes.add(FindingCode.HIDDEN_SKIPPED)
+        elif is_page_frame(child):
+            notes.add(FindingCode.OTHER_PARTS_UNREAD)
+            text.soft_break()
         elif name in UNSUPPORTED:
             notes.add(FindingCode.UNSUPPORTED_CONTENT)
         elif name == "br":
@@ -294,6 +314,21 @@ def lineage(element: Any) -> list[Any]:
         chain.append(node)
         node = node.parent
     return chain
+
+
+def is_page_frame(element: Any) -> bool:
+    """Whether the element is a menu (``<nav>``), or the page's own ``<header>`` or
+    ``<footer>``: one outside any article, section or ``<main>``.
+
+    One that holds an ``<h1>``, a ``<main>`` or an ``<article>`` is content.
+    """
+    if element.name not in ("nav", "header", "footer"):
+        return False
+    if element.name != "nav" and any(
+        parent.name in _OWN_FRAME for parent in element.parents
+    ):
+        return False
+    return element.find(["h1", "main", "article"]) is None
 
 
 def alt(element: Any) -> str:

@@ -1,4 +1,11 @@
-from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 from collections.abc import Mapping
 from enum import StrEnum
 from dataclasses import dataclass, field

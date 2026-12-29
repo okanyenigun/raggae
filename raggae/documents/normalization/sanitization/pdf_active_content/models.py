@@ -6,7 +6,12 @@ from types import MappingProxyType
 from typing import Annotated, Self
 
 from pydantic import (
-    BaseModel, ConfigDict, Field, field_serializer, field_validator, model_validator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_serializer,
+    field_validator,
+    model_validator,
 )
 
 

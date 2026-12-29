@@ -1,12 +1,13 @@
 """Create an unencrypted working copy only when a PDF needs a password."""
 
+import asyncio
+from pathlib import Path
 import pikepdf
 from functools import partial
-from typing import BinaryIO, Unpack, overload
+from typing import BinaryIO
 from .models import PdfAccessFinding, PdfAccessIssue, PdfAccessOutcome, PdfAccessReport
 from ..io import SharedInputOutputHandler
-from ..models import NormalizationRequest, NormalizationResult
-from ..request import NormalizationArguments, resolve_request
+from ..models import NormalizationResult, NormalizationSource
 
 
 class PdfDecryptionNormalizer:
@@ -19,29 +20,36 @@ class PdfDecryptionNormalizer:
     def name(self) -> str:
         return "normalization_pdf_decryption"
 
-    @overload
-    def normalize(
-        self, request: NormalizationRequest
-    ) -> NormalizationResult[PdfAccessReport]: ...
-
-    @overload
-    def normalize(
-        self, **kwargs: Unpack[NormalizationArguments]
-    ) -> NormalizationResult[PdfAccessReport]: ...
+    async def normalize_async(
+        self,
+        source: NormalizationSource,
+        *,
+        output_path: Path | str | None = None,
+        password: str | None = None,
+    ) -> NormalizationResult[PdfAccessReport]:
+        """``normalize``, run in a worker thread so the event loop keeps running."""
+        return await asyncio.to_thread(
+            self.normalize, source, output_path=output_path, password=password
+        )
 
     def normalize(
         self,
-        request: NormalizationRequest | None = None,
-        **kwargs: object,
+        source: NormalizationSource,
+        *,
+        output_path: Path | str | None = None,
+        password: str | None = None,
     ) -> NormalizationResult[PdfAccessReport]:
-        request = resolve_request(request, kwargs)
+        """Normalize ``source`` (a path or bytes) in memory, or into ``output_path`` when given.
 
-        report, artifact = self._io_handler.execute(
-            source=request.source,
-            output_path=request.output_path,
-            transform=partial(self._transform, password=request.source.password),
+        ``password`` opens an encrypted PDF; an unencrypted one is returned unchanged.
+        """
+        if password is not None and not isinstance(password, str):
+            raise TypeError("password must be a string or None")
+        return self._io_handler.execute(
+            source=source,
+            output_path=output_path,
+            transform=partial(self._transform, password=password),
         )
-        return NormalizationResult(artifact=artifact, report=report)
 
     def _transform(
         self, source: BinaryIO, output: BinaryIO, *, password: str | None

@@ -15,7 +15,7 @@ from raggae.documents.layout_analysis import (
     LayoutSurface,
     PdfPageLocation,
 )
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.text_reader import (
     JqJsonLinesTextReader,
     JsonLinesTextReader,
@@ -132,6 +132,7 @@ def test_sources_schema_protocol_and_unchanged_file(
             "region_id",
             "method",
             "content_format",
+            "sheet_name",
         }
     assert TextReadResult.model_validate_json(result.model_dump_json()) == result
     assert "private-password" not in result.model_dump_json()
@@ -268,7 +269,7 @@ def test_layout_refusal_including_an_empty_selection_precedes_io(
 ):
     reader = make_reader(kind)
     source = tmp_path / "does-not-exist"
-    result = reader.read(source, layout=layout)
+    result = reader.read(source, layout=layout, region_ids=[region.id for region in layout.regions])
     assert result.outcome == "failed" and result.blocks == ()
     assert result.findings[0].region_id == "first"
     assert result.findings[0].code == "selection_unsupported"

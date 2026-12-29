@@ -13,7 +13,7 @@ from raggae.documents.layout_analysis import (
     LayoutSurface,
     NativePdfLayoutAnalyzer,
 )
-from raggae.documents.normalization import Artifact
+from raggae.documents.shared.artifacts import Artifact
 from raggae.documents.table_extractor import (
     PdfplumberTableExtractor,
     TableCell,
@@ -339,7 +339,7 @@ def test_a_span_stops_where_another_cell_starts():
         SimpleNamespace(cells=[None, (20, 10, 40, 20)]),
     ]
     cells, row_count, column_count, shortened = PdfplumberTableExtractor._grid(
-        rows, [], 0
+        rows, [], []
     )
     assert [(c.row, c.column, c.row_span, c.column_span) for c in cells] == [
         (0, 0, 2, 1),
